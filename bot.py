@@ -19,37 +19,47 @@ async def cmd_index(message: Message) -> None:
     async with aiohttp.ClientSession() as s:
         async with s.get(RAW_DATA_URL, timeout=15) as r:
             history = json.loads(await r.text())
+
+    if not history:
+        await message.answer("Данные пока не собраны.")
+        return
+
     last = history[-1]
-    parts = last["parts"]
+    parts = last.get("parts", {})
     gm = last.get("gifts_onchain", {})
 
-    market_lines = ""
-    if last.get("global_fng") is not None and last.get("spread") is not None:
-        market_lines += (
-            f"• Crypto F&amp;G: {last['global_fng']}/100 ({last.get('global_label', '')})\n"
-            f"• Спред (GiftIndex − рынок): <b>{last['spread']:+d}</b>\n"
-        )
-    if last.get("btc_price", 0) > 0:
-        market_lines += (
-            f"• BTC: ${last['btc_price']:,.0f} ({last.get('btc_24h_pct', 0):+.2f}% за 24ч)\n"
-        )
+    lines = [
+        f"<b>GiftIndex: {last['index']}/100</b> — {last['label']}",
+        f"💎 <b>Курс GRAM:</b> ${last.get('price_usdt', 0.0):.4f}",
+        "",
+    ]
 
-    await message.answer(
-        f"<b>GiftIndex: {last['index']}/100</b> — {last['label']}\n"
-        f"💎 <b>Курс GRAM:</b> ${last['price_usdt']:.4f}\n\n"
-        f"{market_lines}\n"
-        f"• Цена / RSI: {parts['momentum']}\n"
-        f"• Фандинг: {parts['funding']} ({last['funding_pct']:+.4f}%)\n"
-        f"• TVL: {parts['tvl']}\n"
-        f"• Ончейн-подарки: {parts['gifts_onchain']} "
-        f"(тр. {gm.get('transfers_4h', 0)}, сейлы {gm.get('sales_snap', 0)})",
-        parse_mode="HTML",
+    if last.get("btc_price", 0) > 0:
+        lines.append(
+            f"• BTC: ${last['btc_price']:,.0f} ({last.get('btc_24h_pct', 0):+.2f}% за 24ч)"
+        )
+    if last.get("global_fng") is not None:
+        lines.append(f"• Рынок (F&amp;G): {last['global_fng']}/100")
+
+    lines.extend(
+        [
+            f"• Цена / RSI: {parts.get('momentum', 50.0)}/100",
+            f"• Фандинг: {parts.get('funding', 50.0)}/100 ({last.get('funding_pct', 0.0):+.4f}%)",
+            f"• TVL: {parts.get('tvl', 50.0)}/100",
+            (
+                f"• Ончейн-подарки: {parts.get('gifts_onchain', 50.0)}/100 "
+                f"(тр. {gm.get('transfers_4h', 0)}, сейлы {gm.get('sales_snap', 0)}, "
+                f"{gm.get('active', 0)}/{gm.get('total', 0)})"
+            ),
+        ]
     )
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("chart"))
 async def cmd_chart(message: Message) -> None:
-    await message.answer_photo(RAW_CHART_URL, caption="История GiftIndex, Crypto F&G и курс GRAM")
+    await message.answer_photo(RAW_CHART_URL, caption="История GiftIndex и курс GRAM")
 
 
 async def main() -> None:
