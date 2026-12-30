@@ -14,6 +14,11 @@ TONCENTER_API_KEY = os.getenv("TONCENTER_API_KEY", "")
 TG_BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 TG_CHANNEL_ID = os.getenv("CHANNEL_ID", "")
 
+DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GiftIndex/1.0",
+    "Accept": "application/json",
+}
+
 
 def clamp(x: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, x))
@@ -50,41 +55,95 @@ def get_label(val: int) -> str:
 
 
 def ton_headers() -> dict[str, str]:
-    h = {"Accept": "application/json"}
+    h = dict(DEFAULT_HEADERS)
     if TONCENTER_API_KEY:
         h["X-API-Key"] = TONCENTER_API_KEY
     return h
 
 
-async def fetch_bybit_momentum(session: aiohttp.ClientSession) -> tuple[float, float]:
-    url = "https://api.bybit.com/v5/market/kline?category=spot&symbol=TONUSDT&interval=D&limit=30"
-    async with session.get(url, timeout=15) as r:
-        data = await r.json()
-    klines = data.get("result", {}).get("list", [])
-    closes = [float(k[4]) for k in reversed(klines)]
-    price = closes[-1] if closes else 0.0
-    return clamp(calc_rsi(closes, 14)), price
+async def safe_get_json(session: aiohttp.ClientSession, url: str, params: dict | None = None, headers: dict | None = None) -> dict | list | None:
+    try:
+        async with session.get(url, params=params, headers=headers or DEFAULT_HEADERS, timeout=15) as r:
+            if r.status != 200:
+                return None
+            return await r.json(content_type=None)
+    except Exception:
+        return None
 
 
-async def fetch_bybit_funding(session: aiohttp.ClientSession) -> tuple[float, float]:
-    url = "https://api.bybit.com/v5/market/tickers?category=linear&symbol=TONUSDT"
-    async with session.get(url, timeout=15) as r:
-        data = await r.json()
-    items = data.get("result", {}).get("list", [])
-    if not items:
-        return 50.0, 0.0
-    funding = float(items[0].get("fundingRate", 0.0))
-    return clamp(50.0 + (funding / 0.0005) * 50.0), funding * 100
+async def fetch_momentum_and_price(session: aiohttp.ClientSession) -> tuple[float, float]:
+    # 1. Bybit
+    bybit = await safe_get_json(
+        session,
+        "https://api.bybit.com/v5/market/kline",
+        params={"category": "spot", "symbol": "TONUSDT", "interval": "D", "limit": 30},
+    )
+    if isinstance(bybit, dict):
+        klines = bybit.get("result", {}).get("list", [])
+        if klines:
+            closes = [float(k[4]) for k in reversed(klines)]
+            return clamp(calc_rsi(closes, 14)), closes[-1]
+
+    # 2. OKX fallback
+    okx = await safe_get_json(
+        session,
+        "https://www.okx.com/api/v5/market/candles",
+        params={"instId": "TON-USDT", "bar": "1D", "limit": "30"},
+    )
+    if isinstance(okx, dict):
+        candles = okx.get("data", [])
+        if candles:
+            closes = [float(c[4]) for c in reversed(candles)]
+            return clamp(calc_rsi(closes, 14)), closes[-1]
+
+    # 3. CoinGecko fallback (только цена)
+    cg = await safe_get_json(
+        session,
+        "https://api.coingecko.com/api/v3/simple/price",
+        params={"ids": "the-open-network", "vs_currencies": "usd"},
+    )
+    if isinstance(cg, dict):
+        price = float(cg.get("the-open-network", {}).get("usd", 0.0) or 0.0)
+        if price > 0:
+            return 50.0, price
+
+    return 50.0, 0.0
+
+
+async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float, float]:
+    # 1. Bybit
+    bybit = await safe_get_json(
+        session,
+        "https://api.bybit.com/v5/market/tickers",
+        params={"category": "linear", "symbol": "TONUSDT"},
+    )
+    if isinstance(bybit, dict):
+        items = bybit.get("result", {}).get("list", [])
+        if items:
+            funding = float(items[0].get("fundingRate", 0.0) or 0.0)
+            return clamp(50.0 + (funding / 0.0005) * 50.0), funding * 100
+
+    # 2. OKX fallback
+    okx = await safe_get_json(
+        session,
+        "https://www.okx.com/api/v5/public/funding-rate",
+        params={"instId": "TON-USDT-SWAP"},
+    )
+    if isinstance(okx, dict):
+        data = okx.get("data", [])
+        if data:
+            funding = float(data[0].get("fundingRate", 0.0) or 0.0)
+            return clamp(50.0 + (funding / 0.0005) * 50.0), funding * 100
+
+    return 50.0, 0.0
 
 
 async def fetch_defillama_tvl(session: aiohttp.ClientSession) -> tuple[float, float]:
-    url = "https://api.llama.fi/v2/historicalChainTvl/Ton"
-    async with session.get(url, timeout=15) as r:
-        data = await r.json()
-    if not data or len(data) < 8:
+    data = await safe_get_json(session, "https://api.llama.fi/v2/historicalChainTvl/Ton")
+    if not isinstance(data, list) or len(data) < 8:
         return 50.0, 0.0
-    tvl_now = float(data[-1]["tvl"])
-    tvl_7d = float(data[-8]["tvl"])
+    tvl_now = float(data[-1].get("tvl", 0.0) or 0.0)
+    tvl_7d = float(data[-8].get("tvl", 0.0) or 0.0)
     pct_7d = ((tvl_now - tvl_7d) / tvl_7d * 100.0) if tvl_7d > 0 else 0.0
     return clamp(50.0 + (pct_7d / 15.0) * 50.0), tvl_now
 
@@ -109,33 +168,21 @@ async def fetch_gifts_onchain(
     active_collections = 0
 
     for addr in collections:
-        tr_count = 0
-        sl_count = 0
-        params_tr = {
-            "collection_address": addr,
-            "start_utime": since_utime,
-            "limit": 256,
-            "sort": "desc",
-        }
-        async with session.get(
+        tr_data = await safe_get_json(
+            session,
             f"{TONCENTER_BASE}/nft/transfers",
-            params=params_tr,
+            params={"collection_address": addr, "start_utime": since_utime, "limit": 256, "sort": "desc"},
             headers=ton_headers(),
-            timeout=20,
-        ) as r:
-            if r.status == 200:
-                tr_count = len((await r.json()).get("nft_transfers", []))
+        )
+        tr_count = len(tr_data.get("nft_transfers", [])) if isinstance(tr_data, dict) else 0
 
-        params_sl = {"collection_address": addr, "limit": 100}
-        async with session.get(
+        sl_data = await safe_get_json(
+            session,
             f"{TONCENTER_BASE}/nft/sales",
-            params=params_sl,
+            params={"collection_address": addr, "limit": 100},
             headers=ton_headers(),
-            timeout=20,
-        ) as r:
-            if r.status == 200:
-                raw_sl = await r.json()
-                sl_count = len(raw_sl.get("sales", raw_sl.get("nft_sales", [])))
+        )
+        sl_count = len(sl_data.get("sales", sl_data.get("nft_sales", []))) if isinstance(sl_data, dict) else 0
 
         total_transfers += tr_count
         total_sales += sl_count
@@ -230,8 +277,8 @@ async def main() -> None:
     since_utime = int(now_dt.timestamp()) - 4 * 3600
 
     async with aiohttp.ClientSession() as session:
-        mom_score, price = await fetch_bybit_momentum(session)
-        fund_score, fund_pct = await fetch_bybit_funding(session)
+        mom_score, price = await fetch_momentum_and_price(session)
+        fund_score, fund_pct = await fetch_funding(session)
         tvl_score, tvl_usd = await fetch_defillama_tvl(session)
         gifts_score, gifts_meta = await fetch_gifts_onchain(session, collections, history, since_utime)
 
