@@ -96,7 +96,13 @@ async def fetch_gifts_onchain(
     since_utime: int,
 ) -> tuple[float, dict]:
     if not collections:
-        return 50.0, {"status": "no_collections", "transfers_4h": 0, "sales_snap": 0, "active": 0, "total": 0}
+        return 50.0, {
+            "status": "no_collections",
+            "transfers_4h": 0,
+            "sales_snap": 0,
+            "active": 0,
+            "total": 0,
+        }
 
     total_transfers = 0
     total_sales = 0
@@ -105,13 +111,28 @@ async def fetch_gifts_onchain(
     for addr in collections:
         tr_count = 0
         sl_count = 0
-        params_tr = {"collection_address": addr, "start_utime": since_utime, "limit": 256, "sort": "desc"}
-        async with session.get(f"{TONCENTER_BASE}/nft/transfers", params=params_tr, headers=ton_headers(), timeout=20) as r:
+        params_tr = {
+            "collection_address": addr,
+            "start_utime": since_utime,
+            "limit": 256,
+            "sort": "desc",
+        }
+        async with session.get(
+            f"{TONCENTER_BASE}/nft/transfers",
+            params=params_tr,
+            headers=ton_headers(),
+            timeout=20,
+        ) as r:
             if r.status == 200:
                 tr_count = len((await r.json()).get("nft_transfers", []))
 
         params_sl = {"collection_address": addr, "limit": 100}
-        async with session.get(f"{TONCENTER_BASE}/nft/sales", params=params_sl, headers=ton_headers(), timeout=20) as r:
+        async with session.get(
+            f"{TONCENTER_BASE}/nft/sales",
+            params=params_sl,
+            headers=ton_headers(),
+            timeout=20,
+        ) as r:
             if r.status == 200:
                 raw_sl = await r.json()
                 sl_count = len(raw_sl.get("sales", raw_sl.get("nft_sales", [])))
@@ -124,7 +145,11 @@ async def fetch_gifts_onchain(
         if not TONCENTER_API_KEY:
             await asyncio.sleep(1.1)
 
-    prev_tr = [h.get("gifts_onchain", {}).get("transfers_4h", 0) for h in history[-12:] if h.get("gifts_onchain", {}).get("transfers_4h", 0) > 0]
+    prev_tr = [
+        h.get("gifts_onchain", {}).get("transfers_4h", 0)
+        for h in history[-12:]
+        if h.get("gifts_onchain", {}).get("transfers_4h", 0) > 0
+    ]
     baseline = (sum(prev_tr) / len(prev_tr)) if prev_tr else max(total_transfers, 1)
 
     tr_score = clamp(50.0 * (total_transfers / baseline))
@@ -141,11 +166,13 @@ async def fetch_gifts_onchain(
     }
 
 
-def render_chart(history: list[dict], current_val: int, label: str) -> None:
+def render_chart(history: list[dict], current_val: int, label: str, price: float) -> None:
     fig, ax = plt.subplots(figsize=(8, 4.2), facecolor="#0e1117")
     ax.set_facecolor("#0e1117")
+
     vals = [h["index"] for h in history[-30:]]
     labels = [h["ts"][5:10] for h in history[-30:]]
+
     color = "#ef4444" if current_val < 45 else ("#eab308" if current_val <= 55 else "#22c55e")
     ax.plot(range(len(vals)), vals, color=color, linewidth=2.5, marker="o", markersize=4)
     ax.fill_between(range(len(vals)), vals, 0, color=color, alpha=0.15)
@@ -155,10 +182,16 @@ def render_chart(history: list[dict], current_val: int, label: str) -> None:
     ax.set_xticks(range(0, len(labels), step))
     ax.set_xticklabels(labels[::step], color="#94a3b8")
     ax.tick_params(axis="y", colors="#94a3b8")
-    ax.set_title(f"TON Fear & Greed (+ On-Chain Gifts): {current_val}/100 ({label})", color="white", fontsize=12, pad=12)
+    ax.set_title(
+        f"GiftIndex: {current_val}/100 ({label}) | GRAM: ${price:.4f}",
+        color="white",
+        fontsize=12,
+        pad=12,
+    )
     ax.grid(color="#1e293b", linewidth=0.6)
     for spine in ax.spines.values():
         spine.set_color("#1e293b")
+
     plt.tight_layout()
     plt.savefig(CHART_FILE, dpi=150)
     plt.close()
@@ -182,7 +215,11 @@ async def main() -> None:
     collections = []
     if os.path.exists(COLLECTIONS_FILE):
         with open(COLLECTIONS_FILE, "r", encoding="utf-8") as f:
-            collections = [x.strip() for x in json.load(f) if isinstance(x, str) and x.strip() and not x.strip().startswith("EQ...")]
+            collections = [
+                x.strip()
+                for x in json.load(f)
+                if isinstance(x, str) and x.strip() and not x.strip().startswith("EQ...")
+            ]
 
     history = []
     if os.path.exists(DATA_FILE):
@@ -198,7 +235,11 @@ async def main() -> None:
         tvl_score, tvl_usd = await fetch_defillama_tvl(session)
         gifts_score, gifts_meta = await fetch_gifts_onchain(session, collections, history, since_utime)
 
-    total = int(clamp(round(0.30 * mom_score + 0.25 * fund_score + 0.20 * tvl_score + 0.25 * gifts_score)))
+    total = int(
+        clamp(
+            round(0.30 * mom_score + 0.25 * fund_score + 0.20 * tvl_score + 0.25 * gifts_score)
+        )
+    )
     label = get_label(total)
 
     snap = {
@@ -221,15 +262,17 @@ async def main() -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False, indent=2)
 
-    render_chart(history, total, label)
+    render_chart(history, total, label, price)
 
     caption = (
-        f"<b>TON Fear &amp; Greed: {total}/100</b> ({label})\n"
-        f"• Цена / RSI: {round(mom_score)}/100 (${price:.3f})\n"
+        f"<b>GiftIndex: {total}/100</b> ({label})\n"
+        f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
+        f"• Цена / RSI: {round(mom_score)}/100\n"
         f"• Фандинг: {round(fund_score)}/100 ({fund_pct:+.4f}%)\n"
         f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
         f"• Ончейн-подарки: {round(gifts_score)}/100 "
-        f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, {gifts_meta['active']}/{gifts_meta['total']})"
+        f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, "
+        f"{gifts_meta['active']}/{gifts_meta['total']})"
     )
     await send_to_channel(caption)
 
