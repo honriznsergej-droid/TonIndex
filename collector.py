@@ -61,9 +61,16 @@ def ton_headers() -> dict[str, str]:
     return h
 
 
-async def safe_get_json(session: aiohttp.ClientSession, url: str, params: dict | None = None, headers: dict | None = None) -> dict | list | None:
+async def safe_get_json(
+    session: aiohttp.ClientSession,
+    url: str,
+    params: dict | None = None,
+    headers: dict | None = None,
+) -> dict | list | None:
     try:
-        async with session.get(url, params=params, headers=headers or DEFAULT_HEADERS, timeout=15) as r:
+        async with session.get(
+            url, params=params, headers=headers or DEFAULT_HEADERS, timeout=15
+        ) as r:
             if r.status != 200:
                 return None
             return await r.json(content_type=None)
@@ -148,6 +155,67 @@ async def fetch_defillama_tvl(session: aiohttp.ClientSession) -> tuple[float, fl
     return clamp(50.0 + (pct_7d / 15.0) * 50.0), tvl_now
 
 
+async def fetch_global_fng(session: aiohttp.ClientSession) -> tuple[int | None, str]:
+    data = await safe_get_json(session, "https://api.alternative.me/fng/", params={"limit": 1})
+    if isinstance(data, dict):
+        items = data.get("data", [])
+        if items:
+            try:
+                val = int(items[0].get("value"))
+                cls = str(items[0].get("value_classification", ""))
+                return val, cls
+            except (TypeError, ValueError):
+                pass
+    return None, ""
+
+
+async def fetch_btc_info(session: aiohttp.ClientSession) -> tuple[float, float]:
+    """Возвращает (цена BTCUSDT, изменение за 24ч в %)."""
+    # 1. Bybit
+    bybit = await safe_get_json(
+        session,
+        "https://api.bybit.com/v5/market/tickers",
+        params={"category": "spot", "symbol": "BTCUSDT"},
+    )
+    if isinstance(bybit, dict):
+        items = bybit.get("result", {}).get("list", [])
+        if items:
+            price = float(items[0].get("lastPrice", 0.0) or 0.0)
+            pct = float(items[0].get("price24hPcnt", 0.0) or 0.0) * 100.0
+            if price > 0:
+                return price, pct
+
+    # 2. OKX fallback
+    okx = await safe_get_json(
+        session,
+        "https://www.okx.com/api/v5/market/ticker",
+        params={"instId": "BTC-USDT"},
+    )
+    if isinstance(okx, dict):
+        data = okx.get("data", [])
+        if data:
+            last = float(data[0].get("last", 0.0) or 0.0)
+            open24 = float(data[0].get("open24h", 0.0) or 0.0)
+            pct = ((last - open24) / open24 * 100.0) if open24 > 0 else 0.0
+            if last > 0:
+                return last, pct
+
+    # 3. CoinGecko fallback
+    cg = await safe_get_json(
+        session,
+        "https://api.coingecko.com/api/v3/simple/price",
+        params={"ids": "bitcoin", "vs_currencies": "usd", "include_24hr_change": "true"},
+    )
+    if isinstance(cg, dict):
+        btc = cg.get("bitcoin", {})
+        price = float(btc.get("usd", 0.0) or 0.0)
+        pct = float(btc.get("usd_24h_change", 0.0) or 0.0)
+        if price > 0:
+            return price, pct
+
+    return 0.0, 0.0
+
+
 async def fetch_gifts_onchain(
     session: aiohttp.ClientSession,
     collections: list[str],
@@ -171,7 +239,12 @@ async def fetch_gifts_onchain(
         tr_data = await safe_get_json(
             session,
             f"{TONCENTER_BASE}/nft/transfers",
-            params={"collection_address": addr, "start_utime": since_utime, "limit": 256, "sort": "desc"},
+            params={
+                "collection_address": addr,
+                "start_utime": since_utime,
+                "limit": 256,
+                "sort": "desc",
+            },
             headers=ton_headers(),
         )
         tr_count = len(tr_data.get("nft_transfers", [])) if isinstance(tr_data, dict) else 0
@@ -182,7 +255,11 @@ async def fetch_gifts_onchain(
             params={"collection_address": addr, "limit": 100},
             headers=ton_headers(),
         )
-        sl_count = len(sl_data.get("sales", sl_data.get("nft_sales", []))) if isinstance(sl_data, dict) else 0
+        sl_count = (
+            len(sl_data.get("sales", sl_data.get("nft_sales", [])))
+            if isinstance(sl_data, dict)
+            else 0
+        )
 
         total_transfers += tr_count
         total_sales += sl_count
@@ -213,28 +290,43 @@ async def fetch_gifts_onchain(
     }
 
 
-def render_chart(history: list[dict], current_val: int, label: str, price: float) -> None:
-    fig, ax = plt.subplots(figsize=(8, 4.2), facecolor="#0e1117")
+def render_chart(
+    history: list[dict],
+    current_val: int,
+    label: str,
+    price: float,
+    global_fng: int | None,
+    spread: int | None,
+) -> None:
+    fig, ax = plt.subplots(figsize=(8, 4.4), facecolor="#0e1117")
     ax.set_facecolor("#0e1117")
 
     vals = [h["index"] for h in history[-30:]]
     labels = [h["ts"][5:10] for h in history[-30:]]
 
     color = "#ef4444" if current_val < 45 else ("#eab308" if current_val <= 55 else "#22c55e")
-    ax.plot(range(len(vals)), vals, color=color, linewidth=2.5, marker="o", markersize=4)
+    ax.plot(range(len(vals)), vals, color=color, linewidth=2.5, marker="o", markersize=4, label="GiftIndex")
     ax.fill_between(range(len(vals)), vals, 0, color=color, alpha=0.15)
+
+    global_vals = [h.get("global_fng") for h in history[-30:]]
+    if any(v is not None for v in global_vals):
+        xs = [i for i, v in enumerate(global_vals) if v is not None]
+        ys = [v for v in global_vals if v is not None]
+        ax.plot(xs, ys, color="#38bdf8", linewidth=1.8, linestyle="--", marker="x", markersize=4, label="Crypto F&G")
+        ax.legend(facecolor="#0e1117", edgecolor="#1e293b", labelcolor="white", loc="upper left")
+
     ax.set_ylim(0, 100)
-    ax.axhline(50, color="#64748b", linestyle="--", linewidth=1)
+    ax.axhline(50, color="#64748b", linestyle=":", linewidth=1)
     step = max(1, len(labels) // 6)
     ax.set_xticks(range(0, len(labels), step))
     ax.set_xticklabels(labels[::step], color="#94a3b8")
     ax.tick_params(axis="y", colors="#94a3b8")
-    ax.set_title(
-        f"GiftIndex: {current_val}/100 ({label}) | GRAM: ${price:.4f}",
-        color="white",
-        fontsize=12,
-        pad=12,
-    )
+
+    title = f"GiftIndex: {current_val}/100 ({label}) | GRAM: ${price:.4f}"
+    if global_fng is not None and spread is not None:
+        title += f"\nCrypto F&G: {global_fng} | Спред: {spread:+d}"
+    ax.set_title(title, color="white", fontsize=11, pad=12)
+
     ax.grid(color="#1e293b", linewidth=0.6)
     for spine in ax.spines.values():
         spine.set_color("#1e293b")
@@ -281,6 +373,8 @@ async def main() -> None:
         fund_score, fund_pct = await fetch_funding(session)
         tvl_score, tvl_usd = await fetch_defillama_tvl(session)
         gifts_score, gifts_meta = await fetch_gifts_onchain(session, collections, history, since_utime)
+        global_fng, global_label = await fetch_global_fng(session)
+        btc_price, btc_24h = await fetch_btc_info(session)
 
     total = int(
         clamp(
@@ -288,6 +382,7 @@ async def main() -> None:
         )
     )
     label = get_label(total)
+    spread = (total - global_fng) if global_fng is not None else None
 
     snap = {
         "ts": now_dt.isoformat(),
@@ -296,6 +391,11 @@ async def main() -> None:
         "price_usdt": round(price, 4),
         "funding_pct": round(fund_pct, 4),
         "tvl_usd": round(tvl_usd, 0),
+        "global_fng": global_fng,
+        "global_label": global_label,
+        "spread": spread,
+        "btc_price": round(btc_price, 1),
+        "btc_24h_pct": round(btc_24h, 2),
         "gifts_onchain": gifts_meta,
         "parts": {
             "momentum": round(mom_score, 1),
@@ -309,11 +409,19 @@ async def main() -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(history, f, ensure_ascii=False, indent=2)
 
-    render_chart(history, total, label, price)
+    render_chart(history, total, label, price, global_fng, spread)
+
+    market_lines = ""
+    if global_fng is not None and spread is not None:
+        market_lines += f"• Crypto F&amp;G: {global_fng}/100 ({global_label})\n"
+        market_lines += f"• Спред (GiftIndex − рынок): <b>{spread:+d}</b>\n"
+    if btc_price > 0:
+        market_lines += f"• BTC: ${btc_price:,.0f} ({btc_24h:+.2f}% за 24ч)\n"
 
     caption = (
         f"<b>GiftIndex: {total}/100</b> ({label})\n"
         f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
+        f"{market_lines}\n"
         f"• Цена / RSI: {round(mom_score)}/100\n"
         f"• Фандинг: {round(fund_score)}/100 ({fund_pct:+.4f}%)\n"
         f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
