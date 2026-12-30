@@ -1,0 +1,23 @@
+[
+  {
+    "ts": "2026-12-30T05:32:49.087191+00:00",
+    "index": 47,
+    "label": "Нейтрально",
+    "price_usdt": 0.6778,
+    "funding_pct": 0.0,
+    "tvl_usd": 28915459.0,
+    "gifts_onchain": {
+      "status": "no_collections",
+      "transfers_4h": 0,
+      "sales_snap": 0,
+      "active": 0,
+      "total": 0
+    },
+    "parts": {
+      "momentum": 50.0,
+      "funding": 50.0,
+      "tvl": 33.0,
+      "gifts_onchain": 50.0
+    }
+  }
+]
