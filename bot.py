@@ -23,8 +23,9 @@ async def cmd_index(message: Message) -> None:
     parts = last["parts"]
     gm = last.get("gifts_onchain", {})
     await message.answer(
-        f"<b>TON Fear &amp; Greed: {last['index']}/100</b> — {last['label']}\n"
-        f"• Цена / RSI: {parts['momentum']} (${last['price_usdt']})\n"
+        f"<b>GiftIndex: {last['index']}/100</b> — {last['label']}\n"
+        f"💎 <b>Курс GRAM:</b> ${last['price_usdt']:.4f}\n\n"
+        f"• Цена / RSI: {parts['momentum']}\n"
         f"• Фандинг: {parts['funding']} ({last['funding_pct']:+.4f}%)\n"
         f"• TVL: {parts['tvl']}\n"
         f"• Ончейн-подарки: {parts['gifts_onchain']} "
@@ -35,7 +36,7 @@ async def cmd_index(message: Message) -> None:
 
 @dp.message(Command("chart"))
 async def cmd_chart(message: Message) -> None:
-    await message.answer_photo(RAW_CHART_URL, caption="История TON Fear & Greed (+ ончейн-подарки)")
+    await message.answer_photo(RAW_CHART_URL, caption="История GiftIndex и курс GRAM")
 
 
 async def main() -> None:
