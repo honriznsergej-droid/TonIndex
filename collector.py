@@ -591,10 +591,10 @@ async def main() -> None:
                 clamp(
                     round(
                         0.20 * mom_adj
-                        + 0.08 * ls_adj
+                        + 0.12 * ls_adj
                         + 0.12 * tvl_adj
                         + 0.20 * gifts_adj
-                        + 0.40 * market_score
+                        + 0.36 * market_score
                     )
                 )
             )
@@ -604,8 +604,8 @@ async def main() -> None:
                     round(
                         0.20 * mom_adj
                         + 0.12 * tvl_adj
-                        + 0.23 * gifts_adj
-                        + 0.45 * market_score
+                        + 0.25 * gifts_adj
+                        + 0.43 * market_score
                     )
                 )
             )
