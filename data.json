@@ -201,5 +201,31 @@
       "gifts_onchain": 50.0,
       "market": 19.0
     }
+  },
+  {
+    "ts": "2027-01-01T01:15:49.646200+00:00",
+    "index": 41,
+    "label": "Страх",
+    "price_usdt": 0.6919,
+    "funding_pct": 0.0,
+    "tvl_usd": 29573157.0,
+    "global_fng": 19,
+    "global_label": "Extreme Fear",
+    "btc_price": 49262.3,
+    "btc_24h_pct": -4.44,
+    "gifts_onchain": {
+      "status": "no_collections",
+      "transfers_4h": 0,
+      "sales_snap": 0,
+      "active": 0,
+      "total": 0
+    },
+    "parts": {
+      "momentum": 50.0,
+      "funding": 50.0,
+      "tvl": 44.0,
+      "gifts_onchain": 50.0,
+      "market": 19.0
+    }
   }
 ]
