@@ -219,16 +219,8 @@ async def fetch_momentum_and_price(
 
 
 # ---------------------------------------------------------------------------
-# 2. Long / Short Ratio (OKX -> Bybit -> опциональный прокси)
+# 2. Long / Short Ratio (параллельный опрос + усреднение по ответившим)
 # ---------------------------------------------------------------------------
-def _ratio_to_score(ratio: float) -> float:
-    # ratio = longs / shorts (1.0 -> 50.0, 1.5 -> 60.0, 0.5 -> 33.3)
-    if not math.isfinite(ratio) or ratio <= 0:
-        return 50.0
-    long_share = ratio / (1.0 + ratio)
-    return clamp(long_share * 100.0)
-
-
 def _parse_okx_ls(data) -> tuple[float, float] | None:
     if not isinstance(data, dict) or data.get("code") != "0":
         return None
@@ -236,12 +228,17 @@ def _parse_okx_ls(data) -> tuple[float, float] | None:
     if not rows:
         return None
     row = rows[0]
+    ratio = None
     if isinstance(row, list) and len(row) >= 2:
         ratio = float(row[1])
-        if ratio > 0:
-            long_pct = (ratio / (1.0 + ratio)) * 100.0
-            return ratio, long_pct
-    return None
+    elif isinstance(row, dict):
+        raw = row.get("longShortRatio") or row.get("ratio")
+        if raw is not None:
+            ratio = float(raw)
+    if ratio is None or not math.isfinite(ratio) or ratio <= 0:
+        return None
+    long_pct = (ratio / (1.0 + ratio)) * 100.0
+    return ratio, long_pct
 
 
 def _parse_bybit_ls(data) -> tuple[float, float] | None:
@@ -253,11 +250,30 @@ def _parse_bybit_ls(data) -> tuple[float, float] | None:
     item = items[0]
     buy_r = float(item["buyRatio"])
     sell_r = float(item["sellRatio"])
-    if buy_r < 0 or sell_r <= 0:
+    if not (math.isfinite(buy_r) and math.isfinite(sell_r)) or buy_r < 0 or sell_r <= 0:
         return None
     ratio = buy_r / sell_r
-    long_pct = (buy_r / (buy_r + sell_r)) * 100.0 if (buy_r + sell_r) > 0 else 50.0
+    total = buy_r + sell_r
+    long_pct = (buy_r / total) * 100.0 if total > 0 else 50.0
     return ratio, long_pct
+
+
+def _parse_gate_ls(data) -> tuple[float, float] | None:
+    rows = data if isinstance(data, list) else (data.get("data") if isinstance(data, dict) else None)
+    if not rows:
+        return None
+    last = rows[-1]
+    if not isinstance(last, dict):
+        return None
+    if "long_short" in last and last["long_short"] is not None:
+        ratio = float(last["long_short"])
+        if math.isfinite(ratio) and ratio > 0:
+            return ratio, (ratio / (1.0 + ratio)) * 100.0
+    if "long" in last and "short" in last:
+        l_val, s_val = float(last["long"]), float(last["short"])
+        if math.isfinite(l_val) and math.isfinite(s_val) and l_val >= 0 and s_val > 0:
+            return l_val / s_val, (l_val / (l_val + s_val)) * 100.0
+    return None
 
 
 async def fetch_long_short_ratio(
@@ -265,28 +281,22 @@ async def fetch_long_short_ratio(
 ) -> tuple[float | None, float | None, float | None, dict]:
     candidates = [
         (
-            "okx_gram",
+            "okx",
             "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
             {"ccy": "GRAM", "period": "1H"},
             _parse_okx_ls,
         ),
         (
-            "okx_ton",
-            "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
-            {"ccy": "TON", "period": "1h"},
-            _parse_okx_ls,
-        ),
-        (
-            "bybit_gram",
+            "bybit",
             "https://api.bybit.com/v5/market/account-ratio",
             {"category": "linear", "symbol": "GRAMUSDT", "period": "1h", "limit": 1},
             _parse_bybit_ls,
         ),
         (
-            "bybit_ton",
-            "https://api.bybit.com/v5/market/account-ratio",
-            {"category": "linear", "symbol": "TONUSDT", "period": "1h", "limit": 1},
-            _parse_bybit_ls,
+            "gate",
+            "https://api.gateio.ws/api/v4/futures/usdt/contract_stats",
+            {"contract": "GRAM_USDT", "limit": 1},
+            _parse_gate_ls,
         ),
     ]
 
@@ -296,13 +306,13 @@ async def fetch_long_short_ratio(
             if not isinstance(data, dict) or data.get("ok") is not True:
                 return None
             ratio = float(data["ratio"])
+            if not math.isfinite(ratio) or ratio <= 0:
+                return None
             long_pct = float(data.get("long_pct", (ratio / (1.0 + ratio)) * 100.0))
             return ratio, long_pct
-        candidates.append(("ls_proxy", proxy_url, None, _parse_proxy))
+        candidates.append(("proxy", proxy_url, None, _parse_proxy))
 
-    last_name, last_status = "none", None
-    for name, url, params, parser in candidates:
-        last_name = name
+    async def probe(name: str, url: str, params: dict | None, parser):
         status = None
         try:
             async with session.get(
@@ -312,33 +322,53 @@ async def fetch_long_short_ratio(
                 timeout=aiohttp.ClientTimeout(total=7),
             ) as resp:
                 status = resp.status
-                last_status = status
                 if status != 200:
                     ls_log.warning("long_short source=%s http_status=%s", name, status)
-                    continue
+                    return None
                 payload = await resp.json()
                 parsed = parser(payload)
                 if parsed is None:
-                    ls_log.warning("long_short source=%s invalid_payload", name)
-                    continue
+                    ls_log.warning("long_short source=%s empty_or_invalid", name)
+                    return None
                 ratio, long_pct = parsed
-                score = _ratio_to_score(ratio)
-                ls_log.info(
-                    "long_short source=%s ratio=%.4f long_pct=%.2f score=%.1f",
-                    name, ratio, long_pct, score,
-                )
-                return ratio, long_pct, score, {
-                    "ok": True,
+                return {
                     "source": name,
                     "http_status": status,
+                    "ratio": round(ratio, 4),
+                    "long_pct": round(long_pct, 2),
                 }
         except Exception as exc:
             ls_log.warning("long_short source=%s status=%s err=%s", name, status, type(exc).__name__)
+            return None
 
-    return None, None, None, {
-        "ok": False,
-        "source": last_name,
-        "http_status": last_status,
+    results = await asyncio.gather(*(probe(*c) for c in candidates))
+    valid = [r for r in results if r is not None]
+
+    if not valid:
+        return None, None, None, {
+            "ok": False,
+            "count": 0,
+            "sources": [],
+        }
+
+    avg_long_pct = clamp(sum(r["long_pct"] for r in valid) / len(valid), 0.1, 99.9)
+    avg_ratio = avg_long_pct / (100.0 - avg_long_pct)
+    score = clamp(avg_long_pct)
+
+    ls_log.info(
+        "long_short avg count=%d sources=%s ratio=%.4f long_pct=%.2f score=%.1f",
+        len(valid),
+        [r["source"] for r in valid],
+        avg_ratio,
+        avg_long_pct,
+        score,
+    )
+
+    return avg_ratio, avg_long_pct, score, {
+        "ok": True,
+        "count": len(valid),
+        "sources": [r["source"] for r in valid],
+        "details": valid,
     }
 
 
@@ -622,7 +652,11 @@ async def main() -> None:
         )
         if ls_score_raw is not None and long_pct is not None:
             short_pct = 100.0 - long_pct
-            ls_line = f"• Лонг/Шорт: {long_pct:.0f}% / {short_pct:.0f}% ({round(ls_score_raw)}/100)\n"
+            src_cnt = ls_meta.get("count", 0)
+            ls_line = (
+                f"• Лонг/Шорт: {long_pct:.0f}% / {short_pct:.0f}% "
+                f"({round(ls_score_raw)}/100, бирж: {src_cnt})\n"
+            )
         else:
             ls_line = "• Лонг/Шорт: н/д (вес перераспределён)\n"
 
