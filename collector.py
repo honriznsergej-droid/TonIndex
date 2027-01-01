@@ -30,9 +30,7 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
 LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "4"))
 MAX_HISTORY = 365
 
-# Мягкий масштаб фандинга (в духе классического сглаженного индекса, а не ×1000)
-FUNDING_SCALE = float(os.getenv("FUNDING_SCALE", "350.0"))
-FUNDING_DEADBAND_PCT = float(os.getenv("FUNDING_DEADBAND_PCT", "0.01"))
+ls_log = logging.getLogger("ton_index.long_short")
 
 
 def clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -111,17 +109,6 @@ def calc_rsi(closes: list[float], period: int = 14) -> float | None:
         return 100.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
-
-
-def funding_rate_to_score(rate_pct: float) -> float:
-    # Мёртвая зона вокруг ±0.01% (8ч), затем плавная шкала с лёгким штрафом за крайний перегрев
-    if abs(rate_pct) <= FUNDING_DEADBAND_PCT:
-        return 50.0
-    shifted = rate_pct - FUNDING_DEADBAND_PCT if rate_pct > 0 else rate_pct + FUNDING_DEADBAND_PCT
-    base = 50.0 + shifted * FUNDING_SCALE
-    if base > 75.0:
-        base -= (base - 75.0) * 0.5
-    return clamp(base)
 
 
 # ---------------------------------------------------------------------------
@@ -232,211 +219,125 @@ async def fetch_momentum_and_price(
 
 
 # ---------------------------------------------------------------------------
-# 2. Фандинг GRAM / TON в пересчёте на 8 часов
+# 2. Long / Short Ratio (OKX -> Bybit -> опциональный прокси)
 # ---------------------------------------------------------------------------
-FUNDING_MAX_AGE = 6 * 3600
-FUNDING_BYBIT = "https://api.bybit.com/v5/market/tickers"
-FUNDING_OKX = "https://www.okx.com/api/v5/public/funding-rate"
-FUNDING_GATE_BASE = "https://api.gateio.ws/api/v4/futures/usdt/contracts"
-FUNDING_EXTENDED = "https://api.starknet.extended.exchange/api/v1/info/markets"
-funding_log = logging.getLogger("ton_index.funding")
+def _ratio_to_score(ratio: float) -> float:
+    # ratio = longs / shorts (1.0 -> 50.0, 1.5 -> 60.0, 0.5 -> 33.3)
+    if not math.isfinite(ratio) or ratio <= 0:
+        return 50.0
+    long_share = ratio / (1.0 + ratio)
+    return clamp(long_share * 100.0)
 
 
-def _funding_check(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
+def _parse_okx_ls(data) -> tuple[float, float] | None:
+    if not isinstance(data, dict) or data.get("code") != "0":
+        return None
+    rows = data.get("data") or []
+    if not rows:
+        return None
+    row = rows[0]
+    if isinstance(row, list) and len(row) >= 2:
+        ratio = float(row[1])
+        if ratio > 0:
+            long_pct = (ratio / (1.0 + ratio)) * 100.0
+            return ratio, long_pct
+    return None
 
 
-def _funding_number(value) -> float:
-    _funding_check(
-        isinstance(value, (str, int, float)) and not isinstance(value, bool),
-        "expected a numeric value",
-    )
-    value = float(value)
-    _funding_check(math.isfinite(value), "non-finite value")
-    return value
+def _parse_bybit_ls(data) -> tuple[float, float] | None:
+    if not isinstance(data, dict) or data.get("retCode") != 0:
+        return None
+    items = (data.get("result") or {}).get("list") or []
+    if not items:
+        return None
+    item = items[0]
+    buy_r = float(item["buyRatio"])
+    sell_r = float(item["sellRatio"])
+    if buy_r < 0 or sell_r <= 0:
+        return None
+    ratio = buy_r / sell_r
+    long_pct = (buy_r / (buy_r + sell_r)) * 100.0 if (buy_r + sell_r) > 0 else 50.0
+    return ratio, long_pct
 
 
-def _funding_recent(timestamp: float, now: float) -> None:
-    _funding_check(
-        now - FUNDING_MAX_AGE <= timestamp <= now + 60,
-        "quote timestamp is stale or in the future",
-    )
+async def fetch_long_short_ratio(
+    session: aiohttp.ClientSession,
+) -> tuple[float | None, float | None, float | None, dict]:
+    candidates = [
+        (
+            "okx_gram",
+            "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
+            {"ccy": "GRAM", "period": "1H"},
+            _parse_okx_ls,
+        ),
+        (
+            "okx_ton",
+            "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
+            {"ccy": "TON", "period": "1h"},
+            _parse_okx_ls,
+        ),
+        (
+            "bybit_gram",
+            "https://api.bybit.com/v5/market/account-ratio",
+            {"category": "linear", "symbol": "GRAMUSDT", "period": "1h", "limit": 1},
+            _parse_bybit_ls,
+        ),
+        (
+            "bybit_ton",
+            "https://api.bybit.com/v5/market/account-ratio",
+            {"category": "linear", "symbol": "TONUSDT", "period": "1h", "limit": 1},
+            _parse_bybit_ls,
+        ),
+    ]
 
-
-def _funding_pct(rate, hours, settles_at: float, now: float) -> float:
-    hours = _funding_number(hours)
-    _funding_check(0 < hours <= 24, "invalid funding interval")
-    _funding_check(
-        now - 3600 <= settles_at <= now + hours * 3600 + 3600,
-        "settlement timestamp is stale or inconsistent with the interval",
-    )
-    return _funding_number(_funding_number(rate) * 100 * (8 / hours))
-
-
-def _make_bybit_parser(expected_symbol: str):
-    def _parse(data, now):
-        _funding_check(data.get("retCode") == 0, "Bybit API error")
-        items = data.get("result", {}).get("list") or []
-        _funding_check(bool(items), "Bybit empty list")
-        quote = items[0]
-        _funding_check(quote.get("symbol") == expected_symbol, "wrong Bybit contract")
-        _funding_recent(_funding_number(data["time"]) / 1000, now)
-        return _funding_pct(
-            quote["fundingRate"],
-            quote["fundingIntervalHour"],
-            _funding_number(quote["nextFundingTime"]) / 1000,
-            now,
-        )
-    return _parse
-
-
-def _make_okx_parser(expected_inst: str):
-    def _parse(data, now):
-        _funding_check(data.get("code") == "0", "OKX API error")
-        items = data.get("data") or []
-        _funding_check(bool(items), "OKX empty list")
-        quote = items[0]
-        _funding_check(
-            quote.get("instId") == expected_inst and quote.get("instType") == "SWAP",
-            "wrong OKX contract",
-        )
-        _funding_recent(_funding_number(quote["ts"]) / 1000, now)
-        settlement = _funding_number(quote["fundingTime"])
-        if quote.get("prevFundingTime") not in (None, ""):
-            period_ms = settlement - _funding_number(quote["prevFundingTime"])
-        else:
-            period_ms = _funding_number(quote["nextFundingTime"]) - settlement
-        return _funding_pct(quote["fundingRate"], period_ms / 3_600_000, settlement / 1000, now)
-    return _parse
-
-
-def _make_gate_parser(expected_name: str):
-    def _parse(quote, now):
-        _funding_check(
-            quote.get("name") == expected_name
-            and quote.get("status") == "trading"
-            and quote.get("in_delisting") is False,
-            "Gate contract is not active",
-        )
-        return _funding_pct(
-            quote["funding_rate"],
-            _funding_number(quote["funding_interval"]) / 3600,
-            _funding_number(quote["funding_next_apply"]),
-            now,
-        )
-    return _parse
-
-
-def _make_extended_parser(expected_market: str):
-    def _parse(data, now):
-        _funding_check(data.get("status") == "OK", "Extended API error")
-        items = data.get("data") or []
-        _funding_check(bool(items), "Extended empty list")
-        market = items[0]
-        _funding_check(
-            market.get("name") == expected_market
-            and market.get("type") == "PERPETUAL"
-            and market.get("status") == "ACTIVE"
-            and market.get("active") is True,
-            "Extended contract is not active",
-        )
-        quote = market["marketStats"]
-        return _funding_pct(
-            quote["fundingRate"],
-            1,
-            _funding_number(quote["nextFundingRate"]) / 1000,
-            now,
-        )
-    return _parse
-
-
-def _proxy_funding(data, now):
-    _funding_check(
-        data.get("ok") is True
-        and data.get("source") in ("gate", "bybit", "okx", "extended")
-        and data.get("interval") == "8h",
-        "proxy response does not match funding schema",
-    )
-    fetched = _funding_number(data["fetched_at"])
-    valid_until = _funding_number(data["valid_until"])
-    _funding_recent(fetched, now)
-    _funding_check(now < valid_until <= fetched + 600, "proxy quote has expired")
-    return _funding_number(data["rate_pct"])
-
-
-def _funding_candidates():
-    return (
-        ("bybit_gram", FUNDING_BYBIT, {"category": "linear", "symbol": "GRAMUSDT"}, _make_bybit_parser("GRAMUSDT")),
-        ("bybit_ton", FUNDING_BYBIT, {"category": "linear", "symbol": "TONUSDT"}, _make_bybit_parser("TONUSDT")),
-        ("okx_gram", FUNDING_OKX, {"instId": "GRAM-USDT-SWAP"}, _make_okx_parser("GRAM-USDT-SWAP")),
-        ("okx_ton", FUNDING_OKX, {"instId": "TON-USDT-SWAP"}, _make_okx_parser("TON-USDT-SWAP")),
-        ("gate_gram", f"{FUNDING_GATE_BASE}/GRAM_USDT", None, _make_gate_parser("GRAM_USDT")),
-        ("gate_ton", f"{FUNDING_GATE_BASE}/TON_USDT", None, _make_gate_parser("TON_USDT")),
-        ("extended_gram", FUNDING_EXTENDED, {"market": "GRAM-USD"}, _make_extended_parser("GRAM-USD")),
-        ("extended_ton", FUNDING_EXTENDED, {"market": "TON-USD"}, _make_extended_parser("TON-USD")),
-    )
-
-
-def _funding_excerpt(text: str) -> str:
-    return " ".join("".join(c if c.isprintable() else " " for c in text[:320]).split())[:220]
-
-
-async def _try_funding(session, name, url, params, parser):
-    status = None
-    body = ""
-    try:
-        async with session.get(
-            url,
-            params=params,
-            headers={"Accept": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=7),
-            allow_redirects=False,
-        ) as resp:
-            status = resp.status
-            if status != 200:
-                body = (await resp.content.read(320)).decode("utf-8", "replace")
-                raise ValueError("unexpected HTTP status")
-            body = await resp.text(errors="replace")
-            rate_pct = parser(json.loads(body), time.time())
-    except (aiohttp.ClientError, TimeoutError) as exc:
-        funding_log.warning(
-            "funding source=%s http_status=%s error=%s body=%r",
-            name, status, type(exc).__name__, _funding_excerpt(body),
-        )
-        return None, status
-    except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
-        funding_log.warning(
-            "funding source=%s http_status=%s error=%s body=%r",
-            name, status, _funding_excerpt(str(exc)), _funding_excerpt(body),
-        )
-        return None, status
-    funding_log.info("funding source=%s http_status=%s interval=8h rate_pct=%+.8f", name, status, rate_pct)
-    return rate_pct, status
-
-
-async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float | None, float | None, dict]:
-    candidates = list(_funding_candidates())
-    proxy_url = os.getenv("FUNDING_PROXY_URL", "").strip()
+    proxy_url = os.getenv("LONG_SHORT_PROXY_URL", "").strip()
     if proxy_url:
-        candidates.append(("funding_proxy", proxy_url, None, _proxy_funding))
+        def _parse_proxy(data):
+            if not isinstance(data, dict) or data.get("ok") is not True:
+                return None
+            ratio = float(data["ratio"])
+            long_pct = float(data.get("long_pct", (ratio / (1.0 + ratio)) * 100.0))
+            return ratio, long_pct
+        candidates.append(("ls_proxy", proxy_url, None, _parse_proxy))
 
     last_name, last_status = "none", None
     for name, url, params, parser in candidates:
         last_name = name
-        rate_pct, status = await _try_funding(session, name, url, params, parser)
-        last_status = status
-        if rate_pct is not None:
-            return rate_pct, funding_rate_to_score(rate_pct), {
-                "ok": True,
-                "source": name,
-                "interval": "8h",
-                "http_status": status,
-            }
-    return None, None, {
+        status = None
+        try:
+            async with session.get(
+                url,
+                params=params,
+                headers={"Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=7),
+            ) as resp:
+                status = resp.status
+                last_status = status
+                if status != 200:
+                    ls_log.warning("long_short source=%s http_status=%s", name, status)
+                    continue
+                payload = await resp.json()
+                parsed = parser(payload)
+                if parsed is None:
+                    ls_log.warning("long_short source=%s invalid_payload", name)
+                    continue
+                ratio, long_pct = parsed
+                score = _ratio_to_score(ratio)
+                ls_log.info(
+                    "long_short source=%s ratio=%.4f long_pct=%.2f score=%.1f",
+                    name, ratio, long_pct, score,
+                )
+                return ratio, long_pct, score, {
+                    "ok": True,
+                    "source": name,
+                    "http_status": status,
+                }
+        except Exception as exc:
+            ls_log.warning("long_short source=%s status=%s err=%s", name, status, type(exc).__name__)
+
+    return None, None, None, {
         "ok": False,
-        "source": last_name if candidates else "none",
-        "interval": None,
+        "source": last_name,
         "http_status": last_status,
     }
 
@@ -639,14 +540,13 @@ async def main() -> None:
 
     async with aiohttp.ClientSession(headers={"User-Agent": "TonIndex/1.0"}) as session:
         price, mom_score, mom_meta = await fetch_momentum_and_price(session, history)
-        fund_pct_raw, fund_score_raw, fund_meta = await fetch_funding(session)
+        ls_ratio, long_pct, ls_score_raw, ls_meta = await fetch_long_short_ratio(session)
         tvl_usd, tvl_score = await fetch_tvl(session)
         global_fng, global_label, btc_price, btc_24h, market_score = await fetch_market_context(session)
         gifts_score, gifts_meta = await fetch_gifts_onchain_fast(
             session, collections, history, since_utime
         )
 
-        # Мягкий макро-сдвиг при экстремальном страхе
         market_pull = 0.0
         if global_fng is not None and global_fng < 25:
             market_pull = ((25 - global_fng) / 25.0) * 6.0
@@ -655,13 +555,13 @@ async def main() -> None:
         tvl_adj = clamp(tvl_score - market_pull * 0.5)
         gifts_adj = clamp(gifts_score - market_pull * 0.5)
 
-        if fund_score_raw is not None:
-            fund_adj = clamp(fund_score_raw - market_pull)
+        if ls_score_raw is not None:
+            ls_adj = clamp(ls_score_raw - market_pull)
             total = int(
                 clamp(
                     round(
                         0.20 * mom_adj
-                        + 0.08 * fund_adj
+                        + 0.08 * ls_adj
                         + 0.12 * tvl_adj
                         + 0.20 * gifts_adj
                         + 0.40 * market_score
@@ -669,7 +569,6 @@ async def main() -> None:
                 )
             )
         else:
-            # Перераспределяем 0.08 фандинга: +0.05 в рынок, +0.03 в подарки
             total = int(
                 clamp(
                     round(
@@ -688,7 +587,8 @@ async def main() -> None:
             "index": total,
             "label": label,
             "price_usdt": round(price, 6),
-            "funding_pct": round(fund_pct_raw, 5) if fund_pct_raw is not None else None,
+            "long_short_ratio": round(ls_ratio, 4) if ls_ratio is not None else None,
+            "long_pct": round(long_pct, 2) if long_pct is not None else None,
             "tvl_usd": round(tvl_usd, 2),
             "global_fng": global_fng,
             "global_label": global_label,
@@ -696,12 +596,12 @@ async def main() -> None:
             "btc_24h_pct": round(btc_24h, 2),
             "sources": {
                 "momentum": mom_meta,
-                "funding": fund_meta,
+                "long_short": ls_meta,
             },
             "gifts_onchain": gifts_meta,
             "parts": {
                 "momentum": round(mom_score, 1),
-                "funding": round(fund_score_raw, 1) if fund_score_raw is not None else None,
+                "long_short": round(ls_score_raw, 1) if ls_score_raw is not None else None,
                 "tvl": round(tvl_score, 1),
                 "gifts_onchain": round(gifts_score, 1),
                 "market": round(market_score, 1),
@@ -720,10 +620,11 @@ async def main() -> None:
             if global_fng is not None
             else ""
         )
-        if fund_score_raw is not None and fund_pct_raw is not None:
-            fund_line = f"• Фандинг: {round(fund_score_raw)}/100 ({fund_pct_raw:+.4f}%)\n"
+        if ls_score_raw is not None and long_pct is not None:
+            short_pct = 100.0 - long_pct
+            ls_line = f"• Лонг/Шорт: {long_pct:.0f}% / {short_pct:.0f}% ({round(ls_score_raw)}/100)\n"
         else:
-            fund_line = "• Фандинг: н/д (вес перераспределён)\n"
+            ls_line = "• Лонг/Шорт: н/д (вес перераспределён)\n"
 
         caption = (
             f"<b>Ton Index: {total}/100</b> ({label})\n"
@@ -731,7 +632,7 @@ async def main() -> None:
             f"{btc_line}"
             f"{market_line}"
             f"• Цена / RSI: {round(mom_score)}/100\n"
-            f"{fund_line}"
+            f"{ls_line}"
             f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
             f"• Ончейн-подарки: {round(gifts_score)}/100 "
             f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, "
