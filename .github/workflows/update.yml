@@ -1,32 +1,63 @@
-name: Update TON Fear & Greed Index
+name: Ton Index Collector
 
 on:
   schedule:
+    # Запуск каждые 4 часа (UTC: 00:00, 04:00, 08:00, 12:00, 16:00, 20:00)
     - cron: "0 */4 * * *"
-  workflow_dispatch:
+  workflow_dispatch: # Ручной запуск из вкладки Actions
 
 permissions:
-  contents: write
+  contents: write # Нужно для автокоммита data.json и fng_gauge.png
+
+concurrency:
+  group: ton-index-collector
+  cancel-in-progress: false
 
 jobs:
-  update:
+  collect:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -r requirements.txt
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          else
+            pip install aiohttp matplotlib
+          fi
+
       - name: Run collector
         env:
           TONCENTER_API_KEY: ${{ secrets.TONCENTER_API_KEY }}
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          LONG_SHORT_PROXY_URL: ${{ secrets.LONG_SHORT_PROXY_URL }}
+          LOOKBACK_HOURS: "4"
         run: python collector.py
-      - name: Commit & push
+
+      - name: Commit and push updated data
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add data.json fng_gauge.png
-          git diff --cached --quiet || git commit -m "chore: update TON F&G index"
+          if git diff --cached --quiet; then
+            echo "Нет изменений для коммита."
+            exit 0
+          fi
+
+          git commit -m "chore: update ton index data"
           git push
