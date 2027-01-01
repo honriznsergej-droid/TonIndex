@@ -118,7 +118,6 @@ async def fetch_momentum_and_price(
     spot_price: float | None = None
     source = "none"
 
-    # Спот-тикер Bybit
     bb_tick = await safe_get_json(
         session,
         "https://api.bybit.com/v5/market/tickers",
@@ -132,7 +131,6 @@ async def fetch_momentum_and_price(
     except Exception:
         pass
 
-    # Дневные свечи Bybit
     bb_kl = await safe_get_json(
         session,
         "https://api.bybit.com/v5/market/kline",
@@ -149,7 +147,6 @@ async def fetch_momentum_and_price(
     except Exception:
         pass
 
-    # Фолбэк OKX
     if not closes:
         okx_kl = await safe_get_json(
             session,
@@ -179,7 +176,6 @@ async def fetch_momentum_and_price(
         except Exception:
             pass
 
-    # Фолбэк CoinGecko
     if spot_price is None:
         cg = await safe_get_json(
             session,
@@ -197,12 +193,10 @@ async def fetch_momentum_and_price(
     if spot_price is None:
         spot_price = 0.0
 
-    # Расчёт momentum_score
     rsi_val = calc_rsi(closes, 14) if closes else None
     if rsi_val is not None:
         return spot_price, clamp(rsi_val), {"ok": True, "source": source, "rsi": round(rsi_val, 2)}
 
-    # Фолбэк по изменению цены относительно прошлого снапшота
     prev_price = float(history[-1].get("price_usdt", 0.0)) if history else 0.0
     if spot_price > 0 and prev_price > 0:
         pct = ((spot_price - prev_price) / prev_price) * 100.0
@@ -213,45 +207,42 @@ async def fetch_momentum_and_price(
 
 
 # ---------------------------------------------------------------------------
-# 2. Фандинг (Bybit -> OKX)
+# 2. Фандинг (Bybit -> OKX -> Binance Futures)
 # ---------------------------------------------------------------------------
-async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float, float, dict]:
-    fund_rate: float | None = None
-    source = "none"
-
-    bb = await safe_get_json(
-        session,
-        "https://api.bybit.com/v5/market/tickers",
-        params={"category": "linear", "symbol": "TONUSDT"},
-    )
-    try:
-        items = bb["result"]["list"]
-        if items and items[0].get("fundingRate") not in (None, ""):
-            fund_rate = float(items[0]["fundingRate"]) * 100.0  # в процентах
-            source = "bybit"
-    except Exception:
-        pass
-
-    if fund_rate is None:
-        okx = await safe_get_json(
-            session,
+async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float | None, float | None, dict]:
+    candidates = [
+        (
+            "bybit",
+            "https://api.bybit.com/v5/market/tickers",
+            {"category": "linear", "symbol": "TONUSDT"},
+            lambda d: float(d["result"]["list"][0]["fundingRate"]) * 100.0,
+        ),
+        (
+            "okx",
             "https://www.okx.com/api/v5/public/funding-rate",
-            params={"instId": "TON-USDT-SWAP"},
-        )
+            {"instId": "TON-USDT-SWAP"},
+            lambda d: float(d["data"][0]["fundingRate"]) * 100.0,
+        ),
+        (
+            "binance",
+            "https://fapi.binance.com/fapi/v1/premiumIndex",
+            {"symbol": "TONUSDT"},
+            lambda d: float(d["lastFundingRate"]) * 100.0,
+        ),
+    ]
+
+    for name, url, params, parser in candidates:
+        data = await safe_get_json(session, url, params=params)
+        if not data:
+            continue
         try:
-            data = okx["data"]
-            if data and data[0].get("fundingRate") not in (None, ""):
-                fund_rate = float(data[0]["fundingRate"]) * 100.0
-                source = "okx"
+            rate = parser(data)
+            score = clamp(50.0 + rate * 1000.0)
+            return rate, score, {"ok": True, "source": name}
         except Exception:
-            pass
+            continue
 
-    if fund_rate is None:
-        return 0.0, 50.0, {"ok": False, "source": "none"}
-
-    # -0.05% -> ~0, 0.00% -> 50, +0.05% -> ~100
-    score = clamp(50.0 + fund_rate * 1000.0)
-    return fund_rate, score, {"ok": True, "source": source}
+    return None, None, {"ok": False, "source": "none"}
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +446,7 @@ async def main() -> None:
 
     async with aiohttp.ClientSession(headers={"User-Agent": "TonIndex/1.0"}) as session:
         price, mom_score, mom_meta = await fetch_momentum_and_price(session, history)
-        fund_pct, fund_score, fund_meta = await fetch_funding(session)
+        fund_pct_raw, fund_score_raw, fund_meta = await fetch_funding(session)
         tvl_usd, tvl_score = await fetch_tvl(session)
         global_fng, global_label, btc_price, btc_24h, market_score = await fetch_market_context(session)
         gifts_score, gifts_meta = await fetch_gifts_onchain_fast(
@@ -468,21 +459,35 @@ async def main() -> None:
             market_pull = ((25 - global_fng) / 25.0) * 6.0
 
         mom_adj = clamp(mom_score - market_pull)
-        fund_adj = clamp(fund_score - market_pull)
         tvl_adj = clamp(tvl_score - market_pull * 0.5)
         gifts_adj = clamp(gifts_score - market_pull * 0.5)
 
-        total = int(
-            clamp(
-                round(
-                    0.20 * mom_adj
-                    + 0.15 * fund_adj
-                    + 0.15 * tvl_adj
-                    + 0.15 * gifts_adj
-                    + 0.35 * market_score
+        if fund_score_raw is not None:
+            fund_adj = clamp(fund_score_raw - market_pull)
+            total = int(
+                clamp(
+                    round(
+                        0.20 * mom_adj
+                        + 0.15 * fund_adj
+                        + 0.15 * tvl_adj
+                        + 0.15 * gifts_adj
+                        + 0.35 * market_score
+                    )
                 )
             )
-        )
+        else:
+            # Перераспределяем 0.15 веса фандинга: +0.10 в рынок, +0.05 в подарки
+            total = int(
+                clamp(
+                    round(
+                        0.20 * mom_adj
+                        + 0.15 * tvl_adj
+                        + 0.20 * gifts_adj
+                        + 0.45 * market_score
+                    )
+                )
+            )
+
         label = label_for_index(total)
 
         snap = {
@@ -490,7 +495,7 @@ async def main() -> None:
             "index": total,
             "label": label,
             "price_usdt": round(price, 6),
-            "funding_pct": round(fund_pct, 5),
+            "funding_pct": round(fund_pct_raw, 5) if fund_pct_raw is not None else None,
             "tvl_usd": round(tvl_usd, 2),
             "global_fng": global_fng,
             "global_label": global_label,
@@ -503,7 +508,7 @@ async def main() -> None:
             "gifts_onchain": gifts_meta,
             "parts": {
                 "momentum": round(mom_score, 1),
-                "funding": round(fund_score, 1),
+                "funding": round(fund_score_raw, 1) if fund_score_raw is not None else None,
                 "tvl": round(tvl_score, 1),
                 "gifts_onchain": round(gifts_score, 1),
                 "market": round(market_score, 1),
@@ -524,13 +529,18 @@ async def main() -> None:
             if global_fng is not None
             else ""
         )
+        if fund_score_raw is not None and fund_pct_raw is not None:
+            fund_line = f"• Фандинг: {round(fund_score_raw)}/100 ({fund_pct_raw:+.4f}%)\n"
+        else:
+            fund_line = "• Фандинг: н/д (вес перераспределён)\n"
+
         caption = (
             f"<b>Ton Index: {total}/100</b> ({label})\n"
             f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
             f"{btc_line}"
             f"{market_line}"
             f"• Цена / RSI: {round(mom_score)}/100\n"
-            f"• Фандинг: {round(fund_score)}/100 ({fund_pct:+.4f}%)\n"
+            f"{fund_line}"
             f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
             f"• Ончейн-подарки: {round(gifts_score)}/100 "
             f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, "
