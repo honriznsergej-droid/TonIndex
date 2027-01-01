@@ -1,64 +1,52 @@
 import asyncio
 import json
 import os
+import time
 from datetime import datetime, timezone
-import aiohttp
-import matplotlib.pyplot as plt
+from pathlib import Path
 
-COLLECTIONS_FILE = "collections.json"
-DATA_FILE = "data.json"
-CHART_FILE = "fng_gauge.png"
+import aiohttp
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+
+# ---------------------------------------------------------------------------
+# Конфигурация
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+COLLECTIONS_FILE = BASE_DIR / "collections.json"
+DATA_FILE = BASE_DIR / "data.json"
+CHART_FILE = BASE_DIR / "fng_gauge.png"
 
 TONCENTER_BASE = "https://toncenter.com/api/v3"
-TONCENTER_API_KEY = os.getenv("TONCENTER_API_KEY", "")
-TG_BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-TG_CHANNEL_ID = os.getenv("CHANNEL_ID", "")
+TONCENTER_API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
 
-DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GiftIndex/1.0",
-    "Accept": "application/json",
-}
+TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
+TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
 
-
-def clamp(x: float, lo: float = 0.0, hi: float = 100.0) -> float:
-    return max(lo, min(hi, x))
+LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "4"))
+MAX_HISTORY = 365
 
 
-def calc_rsi(closes: list[float], period: int = 14) -> float:
-    if len(closes) < period + 1:
-        return 50.0
-    gains, losses = [], []
-    for i in range(1, period + 1):
-        diff = closes[-i] - closes[-i - 1]
-        if diff >= 0:
-            gains.append(diff)
-        else:
-            losses.append(abs(diff))
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+def clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, float(v)))
 
 
-def get_label(val: int) -> str:
+def ton_headers() -> dict:
+    return {"X-API-Key": TONCENTER_API_KEY} if TONCENTER_API_KEY else {}
+
+
+def label_for_index(val: int) -> str:
     if val < 25:
         return "Экстремальный страх"
     if val < 45:
         return "Страх"
-    if val <= 55:
+    if val < 56:
         return "Нейтрально"
-    if val < 75:
+    if val < 76:
         return "Жадность"
     return "Экстремальная жадность"
-
-
-def ton_headers() -> dict[str, str]:
-    h = dict(DEFAULT_HEADERS)
-    if TONCENTER_API_KEY:
-        h["X-API-Key"] = TONCENTER_API_KEY
-    return h
 
 
 async def safe_get_json(
@@ -66,140 +54,267 @@ async def safe_get_json(
     url: str,
     params: dict | None = None,
     headers: dict | None = None,
-) -> dict | list | None:
+    timeout: int = 15,
+):
     try:
         async with session.get(
-            url, params=params, headers=headers or DEFAULT_HEADERS, timeout=15
-        ) as r:
-            if r.status != 200:
+            url,
+            params=params,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as resp:
+            if resp.status != 200:
                 return None
-            return await r.json(content_type=None)
+            text = await resp.text()
+            if not text or not text.strip():
+                return None
+            return json.loads(text)
     except Exception:
         return None
 
 
-async def fetch_momentum_and_price(session: aiohttp.ClientSession) -> tuple[float, float]:
-    bybit = await safe_get_json(
+def load_json(path: Path, default):
+    if not path.exists():
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path: Path, obj) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+def calc_rsi(closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0.0))
+        losses.append(max(-diff, 0.0))
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(gains)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+# ---------------------------------------------------------------------------
+# 1. Цена GRAM и Momentum (Bybit -> OKX -> CoinGecko + фолбэк по истории)
+# ---------------------------------------------------------------------------
+async def fetch_momentum_and_price(
+    session: aiohttp.ClientSession,
+    history: list[dict],
+) -> tuple[float, float, dict]:
+    closes: list[float] = []
+    spot_price: float | None = None
+    source = "none"
+
+    # Спот-тикер Bybit
+    bb_tick = await safe_get_json(
+        session,
+        "https://api.bybit.com/v5/market/tickers",
+        params={"category": "spot", "symbol": "TONUSDT"},
+    )
+    try:
+        items = bb_tick["result"]["list"]
+        if items:
+            spot_price = float(items[0]["lastPrice"])
+            source = "bybit_spot"
+    except Exception:
+        pass
+
+    # Дневные свечи Bybit
+    bb_kl = await safe_get_json(
         session,
         "https://api.bybit.com/v5/market/kline",
         params={"category": "spot", "symbol": "TONUSDT", "interval": "D", "limit": 30},
     )
-    if isinstance(bybit, dict):
-        klines = bybit.get("result", {}).get("list", [])
-        if klines:
-            closes = [float(k[4]) for k in reversed(klines)]
-            return clamp(calc_rsi(closes, 14)), closes[-1]
+    try:
+        rows = bb_kl["result"]["list"]
+        if rows:
+            rows = sorted(rows, key=lambda r: int(r[0]))
+            closes = [float(r[4]) for r in rows]
+            if spot_price is None:
+                spot_price = closes[-1]
+            source = "bybit_kline"
+    except Exception:
+        pass
 
-    okx = await safe_get_json(
-        session,
-        "https://www.okx.com/api/v5/market/candles",
-        params={"instId": "TON-USDT", "bar": "1D", "limit": "30"},
-    )
-    if isinstance(okx, dict):
-        candles = okx.get("data", [])
-        if candles:
-            closes = [float(c[4]) for c in reversed(candles)]
-            return clamp(calc_rsi(closes, 14)), closes[-1]
+    # Фолбэк OKX
+    if not closes:
+        okx_kl = await safe_get_json(
+            session,
+            "https://www.okx.com/api/v5/market/candles",
+            params={"instId": "TON-USDT", "bar": "1D", "limit": 30},
+        )
+        try:
+            rows = okx_kl["data"]
+            if rows:
+                rows = sorted(rows, key=lambda r: int(r[0]))
+                closes = [float(r[4]) for r in rows]
+                if spot_price is None:
+                    spot_price = closes[-1]
+                source = "okx_kline"
+        except Exception:
+            pass
 
-    cg = await safe_get_json(
-        session,
-        "https://api.coingecko.com/api/v3/simple/price",
-        params={"ids": "the-open-network", "vs_currencies": "usd"},
-    )
-    if isinstance(cg, dict):
-        price = float(cg.get("the-open-network", {}).get("usd", 0.0) or 0.0)
-        if price > 0:
-            return 50.0, price
+    if spot_price is None:
+        okx_tick = await safe_get_json(
+            session,
+            "https://www.okx.com/api/v5/market/ticker",
+            params={"instId": "TON-USDT"},
+        )
+        try:
+            spot_price = float(okx_tick["data"][0]["last"])
+            source = "okx_spot"
+        except Exception:
+            pass
 
-    return 50.0, 0.0
+    # Фолбэк CoinGecko
+    if spot_price is None:
+        cg = await safe_get_json(
+            session,
+            "https://api.coingecko.com/api/v3/simple/price",
+            params={"ids": "the-open-network", "vs_currencies": "usd"},
+        )
+        try:
+            spot_price = float(cg["the-open-network"]["usd"])
+            source = "coingecko"
+        except Exception:
+            pass
+
+    if spot_price is None and history:
+        spot_price = float(history[-1].get("price_usdt", 0.0))
+    if spot_price is None:
+        spot_price = 0.0
+
+    # Расчёт momentum_score
+    rsi_val = calc_rsi(closes, 14) if closes else None
+    if rsi_val is not None:
+        return spot_price, clamp(rsi_val), {"ok": True, "source": source, "rsi": round(rsi_val, 2)}
+
+    # Фолбэк по изменению цены относительно прошлого снапшота
+    prev_price = float(history[-1].get("price_usdt", 0.0)) if history else 0.0
+    if spot_price > 0 and prev_price > 0:
+        pct = ((spot_price - prev_price) / prev_price) * 100.0
+        est_score = clamp(50.0 + pct * 8.0)
+        return spot_price, est_score, {"ok": False, "source": f"{source}_delta", "rsi": None}
+
+    return spot_price, 50.0, {"ok": False, "source": source, "rsi": None}
 
 
-async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float, float]:
-    bybit = await safe_get_json(
+# ---------------------------------------------------------------------------
+# 2. Фандинг (Bybit -> OKX)
+# ---------------------------------------------------------------------------
+async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float, float, dict]:
+    fund_rate: float | None = None
+    source = "none"
+
+    bb = await safe_get_json(
         session,
         "https://api.bybit.com/v5/market/tickers",
         params={"category": "linear", "symbol": "TONUSDT"},
     )
-    if isinstance(bybit, dict):
-        items = bybit.get("result", {}).get("list", [])
-        if items:
-            funding = float(items[0].get("fundingRate", 0.0) or 0.0)
-            return clamp(50.0 + (funding / 0.0005) * 50.0), funding * 100
+    try:
+        items = bb["result"]["list"]
+        if items and items[0].get("fundingRate") not in (None, ""):
+            fund_rate = float(items[0]["fundingRate"]) * 100.0  # в процентах
+            source = "bybit"
+    except Exception:
+        pass
 
-    okx = await safe_get_json(
+    if fund_rate is None:
+        okx = await safe_get_json(
+            session,
+            "https://www.okx.com/api/v5/public/funding-rate",
+            params={"instId": "TON-USDT-SWAP"},
+        )
+        try:
+            data = okx["data"]
+            if data and data[0].get("fundingRate") not in (None, ""):
+                fund_rate = float(data[0]["fundingRate"]) * 100.0
+                source = "okx"
+        except Exception:
+            pass
+
+    if fund_rate is None:
+        return 0.0, 50.0, {"ok": False, "source": "none"}
+
+    # -0.05% -> ~0, 0.00% -> 50, +0.05% -> ~100
+    score = clamp(50.0 + fund_rate * 1000.0)
+    return fund_rate, score, {"ok": True, "source": source}
+
+
+# ---------------------------------------------------------------------------
+# 3. TVL (DefiLlama)
+# ---------------------------------------------------------------------------
+async def fetch_tvl(session: aiohttp.ClientSession) -> tuple[float, float]:
+    data = await safe_get_json(
         session,
-        "https://www.okx.com/api/v5/public/funding-rate",
-        params={"instId": "TON-USDT-SWAP"},
+        "https://api.llama.fi/v2/historicalChainTvl/TON",
     )
-    if isinstance(okx, dict):
-        data = okx.get("data", [])
-        if data:
-            funding = float(data[0].get("fundingRate", 0.0) or 0.0)
-            return clamp(50.0 + (funding / 0.0005) * 50.0), funding * 100
-
-    return 50.0, 0.0
-
-
-async def fetch_defillama_tvl(session: aiohttp.ClientSession) -> tuple[float, float]:
-    data = await safe_get_json(session, "https://api.llama.fi/v2/historicalChainTvl/Ton")
-    if not isinstance(data, list) or len(data) < 8:
-        return 50.0, 0.0
-    tvl_now = float(data[-1].get("tvl", 0.0) or 0.0)
-    tvl_7d = float(data[-8].get("tvl", 0.0) or 0.0)
-    pct_7d = ((tvl_now - tvl_7d) / tvl_7d * 100.0) if tvl_7d > 0 else 0.0
-    return clamp(50.0 + (pct_7d / 15.0) * 50.0), tvl_now
+    if not isinstance(data, list) or len(data) < 2:
+        return 0.0, 50.0
+    curr = float(data[-1].get("tvl", 0.0))
+    idx_7d = max(0, len(data) - 8)
+    prev = float(data[idx_7d].get("tvl", curr)) or 1.0
+    pct_7d = ((curr - prev) / prev) * 100.0
+    score = clamp(50.0 + pct_7d * 2.5)
+    return curr, score
 
 
-async def fetch_global_fng(session: aiohttp.ClientSession) -> tuple[float, int | None, str]:
-    data = await safe_get_json(session, "https://api.alternative.me/fng/", params={"limit": 1})
-    if isinstance(data, dict):
-        items = data.get("data", [])
-        if items:
-            try:
-                val = int(items[0].get("value"))
-                cls = str(items[0].get("value_classification", ""))
-                return clamp(float(val)), val, cls
-            except (TypeError, ValueError):
-                pass
-    return 50.0, None, ""
+# ---------------------------------------------------------------------------
+# 4. Глобальный рынок (Alternative.me F&G + BTC)
+# ---------------------------------------------------------------------------
+async def fetch_market_context(session: aiohttp.ClientSession) -> tuple[int | None, str, float, float, float]:
+    global_fng: int | None = None
+    global_label = "N/A"
+    fng_data = await safe_get_json(session, "https://api.alternative.me/fng/?limit=1")
+    try:
+        item = fng_data["data"][0]
+        global_fng = int(item["value"])
+        global_label = str(item.get("value_classification", ""))
+    except Exception:
+        pass
 
-
-async def fetch_btc_info(session: aiohttp.ClientSession) -> tuple[float, float]:
-    bybit = await safe_get_json(
+    btc_price, btc_24h = 0.0, 0.0
+    cg = await safe_get_json(
         session,
-        "https://api.bybit.com/v5/market/tickers",
-        params={"category": "spot", "symbol": "BTCUSDT"},
+        "https://api.coingecko.com/api/v3/simple/price",
+        params={"ids": "bitcoin", "vs_currencies": "usd", "include_24hr_change": "true"},
     )
-    if isinstance(bybit, dict):
-        items = bybit.get("result", {}).get("list", [])
-        if items:
-            price = float(items[0].get("lastPrice", 0.0) or 0.0)
-            pct = float(items[0].get("price24hPcnt", 0.0) or 0.0) * 100.0
-            if price > 0:
-                return price, pct
+    try:
+        btc_price = float(cg["bitcoin"]["usd"])
+        btc_24h = float(cg["bitcoin"].get("usd_24h_change", 0.0))
+    except Exception:
+        pass
 
-    okx = await safe_get_json(
-        session,
-        "https://www.okx.com/api/v5/market/ticker",
-        params={"instId": "BTC-USDT"},
-    )
-    if isinstance(okx, dict):
-        data = okx.get("data", [])
-        if data:
-            last = float(data[0].get("last", 0.0) or 0.0)
-            open24 = float(data[0].get("open24h", 0.0) or 0.0)
-            pct = ((last - open24) / open24 * 100.0) if open24 > 0 else 0.0
-            if last > 0:
-                return last, pct
+    if global_fng is not None:
+        market_score = clamp(global_fng)
+    else:
+        market_score = clamp(50.0 + btc_24h * 4.0)
 
-    return 0.0, 0.0
+    return global_fng, global_label, btc_price, btc_24h, market_score
 
 
-async def fetch_gifts_onchain(
+# ---------------------------------------------------------------------------
+# 5. Ончейн-подарки (TON Center v3)
+# ---------------------------------------------------------------------------
+async def fetch_gifts_onchain_fast(
     session: aiohttp.ClientSession,
     collections: list[str],
     history: list[dict],
     since_utime: int,
+    concurrency: int = 4,
 ) -> tuple[float, dict]:
     if not collections:
         return 50.0, {
@@ -210,43 +325,43 @@ async def fetch_gifts_onchain(
             "total": 0,
         }
 
-    total_transfers = 0
-    total_sales = 0
-    active_collections = 0
+    sem = asyncio.Semaphore(concurrency if TONCENTER_API_KEY else 1)
 
-    for addr in collections:
-        tr_data = await safe_get_json(
-            session,
-            f"{TONCENTER_BASE}/nft/transfers",
-            params={
-                "collection_address": addr,
-                "start_utime": since_utime,
-                "limit": 256,
-                "sort": "desc",
-            },
-            headers=ton_headers(),
-        )
-        tr_count = len(tr_data.get("nft_transfers", [])) if isinstance(tr_data, dict) else 0
+    async def check_one(addr: str) -> tuple[int, int]:
+        async with sem:
+            tr_data = await safe_get_json(
+                session,
+                f"{TONCENTER_BASE}/nft/transfers",
+                params={
+                    "collection_address": addr,
+                    "start_utime": since_utime,
+                    "limit": 256,
+                    "sort": "desc",
+                },
+                headers=ton_headers(),
+            )
+            tr_count = len(tr_data.get("nft_transfers", [])) if isinstance(tr_data, dict) else 0
 
-        sl_data = await safe_get_json(
-            session,
-            f"{TONCENTER_BASE}/nft/sales",
-            params={"collection_address": addr, "limit": 100},
-            headers=ton_headers(),
-        )
-        sl_count = (
-            len(sl_data.get("sales", sl_data.get("nft_sales", [])))
-            if isinstance(sl_data, dict)
-            else 0
-        )
+            sl_data = await safe_get_json(
+                session,
+                f"{TONCENTER_BASE}/nft/sales",
+                params={"collection_address": addr, "limit": 100},
+                headers=ton_headers(),
+            )
+            sl_count = (
+                len(sl_data.get("sales", sl_data.get("nft_sales", [])))
+                if isinstance(sl_data, dict)
+                else 0
+            )
 
-        total_transfers += tr_count
-        total_sales += sl_count
-        if tr_count > 0 or sl_count > 0:
-            active_collections += 1
+            if not TONCENTER_API_KEY:
+                await asyncio.sleep(1.1)
+            return tr_count, sl_count
 
-        if not TONCENTER_API_KEY:
-            await asyncio.sleep(1.1)
+    results = await asyncio.gather(*(check_one(addr) for addr in collections))
+    total_transfers = sum(t for t, _ in results)
+    total_sales = sum(s for _, s in results)
+    active_collections = sum(1 for t, s in results if t > 0 or s > 0)
 
     prev_tr = [
         h.get("gifts_onchain", {}).get("transfers_4h", 0)
@@ -269,134 +384,160 @@ async def fetch_gifts_onchain(
     }
 
 
+# ---------------------------------------------------------------------------
+# 6. Отрисовка графика fng_gauge.png
+# ---------------------------------------------------------------------------
 def render_chart(history: list[dict], current_val: int, label: str, price: float) -> None:
-    fig, ax = plt.subplots(figsize=(8, 4.2), facecolor="#0e1117")
-    ax.set_facecolor("#0e1117")
+    plt.style.use("dark_background")
+    fig, ax = plt.subplots(figsize=(10, 4.8), facecolor="#0d1117")
+    ax.set_facecolor("#0d1117")
 
-    vals = [h["index"] for h in history[-30:]]
-    labels = [h["ts"][5:10] for h in history[-30:]]
+    dates = [
+        datetime.fromisoformat(h["ts"].replace("Z", "+00:00"))
+        for h in history[-60:]
+    ]
+    values = [int(h["index"]) for h in history[-60:]]
 
-    color = "#ef4444" if current_val < 45 else ("#eab308" if current_val <= 55 else "#22c55e")
-    ax.plot(range(len(vals)), vals, color=color, linewidth=2.5, marker="o", markersize=4)
-    ax.fill_between(range(len(vals)), vals, 0, color=color, alpha=0.15)
+    line_color = "#ff4d4f" if current_val < 45 else ("#fadb14" if current_val < 56 else "#52c41a")
+    ax.plot(dates, values, color=line_color, linewidth=2.4, marker="o", markersize=4)
+    ax.fill_between(dates, values, 0, color=line_color, alpha=0.14)
+    ax.axhline(50, color="#6e7681", linestyle=":", linewidth=1.2)
 
     ax.set_ylim(0, 100)
-    ax.axhline(50, color="#64748b", linestyle=":", linewidth=1)
-    step = max(1, len(labels) // 6)
-    ax.set_xticks(range(0, len(labels), step))
-    ax.set_xticklabels(labels[::step], color="#94a3b8")
-    ax.tick_params(axis="y", colors="#94a3b8")
+    ax.grid(color="#21262d", linewidth=0.8)
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
+    fig.autofmt_xdate(rotation=25)
+
     ax.set_title(
-        f"GiftIndex: {current_val}/100 ({label}) | GRAM: ${price:.4f}",
+        f"Ton Index: {current_val}/100 ({label}) | GRAM: ${price:.4f}",
         color="white",
         fontsize=12,
         pad=12,
     )
-    ax.grid(color="#1e293b", linewidth=0.6)
-    for spine in ax.spines.values():
-        spine.set_color("#1e293b")
-
     plt.tight_layout()
-    plt.savefig(CHART_FILE, dpi=150)
-    plt.close()
+    plt.savefig(CHART_FILE, dpi=140, facecolor="#0d1117")
+    plt.close(fig)
 
 
-async def send_to_channel(text: str) -> None:
-    if not TG_BOT_TOKEN or not TG_CHANNEL_ID:
+async def send_telegram_photo(session: aiohttp.ClientSession, caption: str) -> None:
+    if not TG_BOT_TOKEN or not TG_CHAT_ID or not CHART_FILE.exists():
         return
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto"
     form = aiohttp.FormData()
-    form.add_field("chat_id", TG_CHANNEL_ID)
-    form.add_field("caption", text)
+    form.add_field("chat_id", TG_CHAT_ID)
+    form.add_field("caption", caption)
     form.add_field("parse_mode", "HTML")
     with open(CHART_FILE, "rb") as f:
-        form.add_field("photo", f, filename=CHART_FILE, content_type="image/png")
-        async with aiohttp.ClientSession() as s:
-            await s.post(url, data=form)
+        form.add_field("photo", f, filename="fng_gauge.png", content_type="image/png")
+        try:
+            async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=30)):
+                pass
+        except Exception:
+            pass
 
 
+# ---------------------------------------------------------------------------
+# Точка входа
+# ---------------------------------------------------------------------------
 async def main() -> None:
-    collections = []
-    if os.path.exists(COLLECTIONS_FILE):
-        with open(COLLECTIONS_FILE, "r", encoding="utf-8") as f:
-            collections = [
-                x.strip()
-                for x in json.load(f)
-                if isinstance(x, str) and x.strip() and not x.strip().startswith("EQ...")
-            ]
+    history: list[dict] = load_json(DATA_FILE, [])
+    if not isinstance(history, list):
+        history = []
 
-    history = []
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            history = json.load(f)
+    raw_collections = load_json(COLLECTIONS_FILE, [])
+    collections = [
+        str(x).strip()
+        for x in raw_collections
+        if isinstance(x, str) and str(x).strip().startswith(("EQ", "UQ"))
+    ] if isinstance(raw_collections, list) else []
 
-    now_dt = datetime.now(timezone.utc)
-    since_utime = int(now_dt.timestamp()) - 4 * 3600
+    since_utime = int(time.time()) - LOOKBACK_HOURS * 3600
 
-    async with aiohttp.ClientSession() as session:
-        mom_score, price = await fetch_momentum_and_price(session)
-        fund_score, fund_pct = await fetch_funding(session)
-        tvl_score, tvl_usd = await fetch_defillama_tvl(session)
-        gifts_score, gifts_meta = await fetch_gifts_onchain(session, collections, history, since_utime)
-        market_score, global_fng, global_label = await fetch_global_fng(session)
-        btc_price, btc_24h = await fetch_btc_info(session)
+    async with aiohttp.ClientSession(headers={"User-Agent": "TonIndex/1.0"}) as session:
+        price, mom_score, mom_meta = await fetch_momentum_and_price(session, history)
+        fund_pct, fund_score, fund_meta = await fetch_funding(session)
+        tvl_usd, tvl_score = await fetch_tvl(session)
+        global_fng, global_label, btc_price, btc_24h, market_score = await fetch_market_context(session)
+        gifts_score, gifts_meta = await fetch_gifts_onchain_fast(
+            session, collections, history, since_utime
+        )
 
-    total = int(
-        clamp(
-            round(
-                0.25 * mom_score
-                + 0.20 * fund_score
-                + 0.15 * tvl_score
-                + 0.15 * gifts_score
-                + 0.25 * market_score
+        # Мягкий сдвиг вниз при экстремальном страхе на макро
+        market_pull = 0.0
+        if global_fng is not None and global_fng < 25:
+            market_pull = ((25 - global_fng) / 25.0) * 6.0
+
+        mom_adj = clamp(mom_score - market_pull)
+        fund_adj = clamp(fund_score - market_pull)
+        tvl_adj = clamp(tvl_score - market_pull * 0.5)
+        gifts_adj = clamp(gifts_score - market_pull * 0.5)
+
+        total = int(
+            clamp(
+                round(
+                    0.20 * mom_adj
+                    + 0.15 * fund_adj
+                    + 0.15 * tvl_adj
+                    + 0.15 * gifts_adj
+                    + 0.35 * market_score
+                )
             )
         )
-    )
-    label = get_label(total)
+        label = label_for_index(total)
 
-    snap = {
-        "ts": now_dt.isoformat(),
-        "index": total,
-        "label": label,
-        "price_usdt": round(price, 4),
-        "funding_pct": round(fund_pct, 4),
-        "tvl_usd": round(tvl_usd, 0),
-        "global_fng": global_fng,
-        "global_label": global_label,
-        "btc_price": round(btc_price, 1),
-        "btc_24h_pct": round(btc_24h, 2),
-        "gifts_onchain": gifts_meta,
-        "parts": {
-            "momentum": round(mom_score, 1),
-            "funding": round(fund_score, 1),
-            "tvl": round(tvl_score, 1),
-            "gifts_onchain": round(gifts_score, 1),
-            "market": round(market_score, 1),
-        },
-    }
-    history.append(snap)
-    history = history[-365:]
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
+        snap = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "index": total,
+            "label": label,
+            "price_usdt": round(price, 6),
+            "funding_pct": round(fund_pct, 5),
+            "tvl_usd": round(tvl_usd, 2),
+            "global_fng": global_fng,
+            "global_label": global_label,
+            "btc_price": round(btc_price, 2),
+            "btc_24h_pct": round(btc_24h, 2),
+            "sources": {
+                "momentum": mom_meta,
+                "funding": fund_meta,
+            },
+            "gifts_onchain": gifts_meta,
+            "parts": {
+                "momentum": round(mom_score, 1),
+                "funding": round(fund_score, 1),
+                "tvl": round(tvl_score, 1),
+                "gifts_onchain": round(gifts_score, 1),
+                "market": round(market_score, 1),
+            },
+        }
 
-    render_chart(history, total, label, price)
+        history.append(snap)
+        history = history[-MAX_HISTORY:]
+        save_json(DATA_FILE, history)
 
-    btc_line = f"• BTC: ${btc_price:,.0f} ({btc_24h:+.2f}% за 24ч)\n" if btc_price > 0 else ""
-    market_line = f"• Рынок (F&amp;G): {global_fng}/100\n" if global_fng is not None else ""
+        render_chart(history, total, label, price)
 
-    caption = (
-        f"<b>GiftIndex: {total}/100</b> ({label})\n"
-        f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
-        f"{btc_line}"
-        f"{market_line}"
-        f"• Цена / RSI: {round(mom_score)}/100\n"
-        f"• Фандинг: {round(fund_score)}/100 ({fund_pct:+.4f}%)\n"
-        f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
-        f"• Ончейн-подарки: {round(gifts_score)}/100 "
-        f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, "
-        f"{gifts_meta['active']}/{gifts_meta['total']})"
-    )
-    await send_to_channel(caption)
+        btc_line = (
+            f"₿ <b>BTC:</b> ${btc_price:,.0f} ({btc_24h:+.2f}%)\n" if btc_price > 0 else ""
+        )
+        market_line = (
+            f"• Общий рынок (F&G): {global_fng}/100 ({global_label})\n"
+            if global_fng is not None
+            else ""
+        )
+        caption = (
+            f"<b>Ton Index: {total}/100</b> ({label})\n"
+            f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
+            f"{btc_line}"
+            f"{market_line}"
+            f"• Цена / RSI: {round(mom_score)}/100\n"
+            f"• Фандинг: {round(fund_score)}/100 ({fund_pct:+.4f}%)\n"
+            f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
+            f"• Ончейн-подарки: {round(gifts_score)}/100 "
+            f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, "
+            f"{gifts_meta['active']}/{gifts_meta['total']})"
+        )
+
+        await send_telegram_photo(session, caption)
 
 
 if __name__ == "__main__":
