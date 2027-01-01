@@ -392,5 +392,44 @@
       "gifts_onchain": 48.7,
       "market": 19.0
     }
+  },
+  {
+    "ts": "2027-01-01T15:12:12.087257+00:00",
+    "index": 37,
+    "label": "Страх",
+    "price_usdt": 0.697,
+    "funding_pct": 0.01,
+    "tvl_usd": 29606241.0,
+    "global_fng": 19,
+    "global_label": "Extreme Fear",
+    "btc_price": 48986.0,
+    "btc_24h_pct": -3.32,
+    "sources": {
+      "momentum": {
+        "ok": true,
+        "source": "bybit_kline_gramusdt",
+        "rsi": 38.38
+      },
+      "funding": {
+        "ok": true,
+        "source": "bybit_gram",
+        "interval": "8h",
+        "http_status": 200
+      }
+    },
+    "gifts_onchain": {
+      "status": "ok",
+      "transfers_4h": 14589,
+      "sales_snap": 0,
+      "active": 117,
+      "total": 126
+    },
+    "parts": {
+      "momentum": 38.4,
+      "funding": 50.0,
+      "tvl": 44.2,
+      "gifts_onchain": 66.7,
+      "market": 19.0
+    }
   }
 ]
