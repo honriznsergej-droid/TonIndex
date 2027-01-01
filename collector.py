@@ -30,6 +30,10 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
 LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "4"))
 MAX_HISTORY = 365
 
+# Мягкий масштаб фандинга (в духе классического сглаженного индекса, а не ×1000)
+FUNDING_SCALE = float(os.getenv("FUNDING_SCALE", "350.0"))
+FUNDING_DEADBAND_PCT = float(os.getenv("FUNDING_DEADBAND_PCT", "0.01"))
+
 
 def clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, float(v)))
@@ -107,6 +111,17 @@ def calc_rsi(closes: list[float], period: int = 14) -> float | None:
         return 100.0
     rs = avg_gain / avg_loss
     return 100.0 - (100.0 / (1.0 + rs))
+
+
+def funding_rate_to_score(rate_pct: float) -> float:
+    # Мёртвая зона вокруг ±0.01% (8ч), затем плавная шкала с лёгким штрафом за крайний перегрев
+    if abs(rate_pct) <= FUNDING_DEADBAND_PCT:
+        return 50.0
+    shifted = rate_pct - FUNDING_DEADBAND_PCT if rate_pct > 0 else rate_pct + FUNDING_DEADBAND_PCT
+    base = 50.0 + shifted * FUNDING_SCALE
+    if base > 75.0:
+        base -= (base - 75.0) * 0.5
+    return clamp(base)
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +427,7 @@ async def fetch_funding(session: aiohttp.ClientSession) -> tuple[float | None, f
         rate_pct, status = await _try_funding(session, name, url, params, parser)
         last_status = status
         if rate_pct is not None:
-            return rate_pct, clamp(50.0 + rate_pct * 1000.0), {
+            return rate_pct, funding_rate_to_score(rate_pct), {
                 "ok": True,
                 "source": name,
                 "interval": "8h",
@@ -540,9 +555,12 @@ async def fetch_gifts_onchain_fast(
     baseline = (sum(prev_tr) / len(prev_tr)) if prev_tr else max(total_transfers, 1)
 
     tr_score = clamp(50.0 * (total_transfers / baseline))
-    sl_score = clamp(min(100.0, total_sales * 2.0))
     br_score = clamp((active_collections / len(collections)) * 100.0)
-    score = clamp(0.45 * tr_score + 0.30 * sl_score + 0.25 * br_score)
+    if total_sales > 0:
+        sl_score = clamp(min(100.0, total_sales * 2.0))
+        score = clamp(0.45 * tr_score + 0.30 * sl_score + 0.25 * br_score)
+    else:
+        score = clamp(0.65 * tr_score + 0.35 * br_score)
 
     return score, {
         "status": "ok",
@@ -628,6 +646,7 @@ async def main() -> None:
             session, collections, history, since_utime
         )
 
+        # Мягкий макро-сдвиг при экстремальном страхе
         market_pull = 0.0
         if global_fng is not None and global_fng < 25:
             market_pull = ((25 - global_fng) / 25.0) * 6.0
@@ -642,20 +661,21 @@ async def main() -> None:
                 clamp(
                     round(
                         0.20 * mom_adj
-                        + 0.15 * fund_adj
-                        + 0.15 * tvl_adj
-                        + 0.15 * gifts_adj
-                        + 0.35 * market_score
+                        + 0.08 * fund_adj
+                        + 0.12 * tvl_adj
+                        + 0.20 * gifts_adj
+                        + 0.40 * market_score
                     )
                 )
             )
         else:
+            # Перераспределяем 0.08 фандинга: +0.05 в рынок, +0.03 в подарки
             total = int(
                 clamp(
                     round(
                         0.20 * mom_adj
-                        + 0.15 * tvl_adj
-                        + 0.20 * gifts_adj
+                        + 0.12 * tvl_adj
+                        + 0.23 * gifts_adj
                         + 0.45 * market_score
                     )
                 )
