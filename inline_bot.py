@@ -1,14 +1,11 @@
 import asyncio
 import logging
 import os
+import re
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
-from aiogram.types import (
-    InlineQueryResultArticle,
-    InputTextMessageContent,
-    LinkPreviewOptions,
-)
+from aiogram.types import InlineQueryResultPhoto
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("ton_inline_bot")
@@ -24,6 +21,7 @@ if RAW_GITHUB_RAW_BASE.startswith("GITHUB_RAW_BASE="):
 
 GITHUB_RAW_BASE = RAW_GITHUB_RAW_BASE.rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
+MAX_CAPTION_LEN = 1024
 
 if not TG_BOT_TOKEN:
     raise RuntimeError("TG_BOT_TOKEN is not set")
@@ -116,6 +114,20 @@ def explain_gifts(score: float | int | None, transfers: int, active: int, total:
     return f"аномально высокая активность — {transfers} переводов и живые торги в {act_note}, комьюнити явно не спит."
 
 
+def _html_visible_len(text: str) -> int:
+    return len(re.sub(r"<[^>]+>", "", text))
+
+
+def _fit_caption(text: str, limit: int = MAX_CAPTION_LEN) -> str:
+    if _html_visible_len(text) <= limit:
+        return text
+    footer = "\n\nСоздано: @AtlantCrypto24"
+    body = text[:-len(footer)] if text.endswith(footer) else text
+    while body and _html_visible_len(body + "…" + footer) > limit:
+        body = body[:-1]
+    return body + "…" + footer
+
+
 async def fetch_latest_snap() -> dict | None:
     url = f"{GITHUB_RAW_BASE}/data.json"
     async with aiohttp.ClientSession() as session:
@@ -177,7 +189,7 @@ def build_short_caption(snap: dict) -> str:
     )
     ls_line, _, _ = format_ls_line(snap, parts)
 
-    return (
+    caption = (
         f"<b>Ton Index</b>, Индекс страха и жадности в экосистеме Ton: <b>{total}/100 ({label})</b>\n"
         f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
         f"{btc_line}"
@@ -188,6 +200,7 @@ def build_short_caption(snap: dict) -> str:
         f"- Ончейн-подарки: {round(gft)}/100 (тр. {transfers}, {active}/{total_col}) — {mood_label(gft)}\n\n"
         f"Создано: @AtlantCrypto24"
     )
+    return _fit_caption(caption)
 
 
 def build_detailed_caption(snap: dict) -> str:
@@ -222,7 +235,7 @@ def build_detailed_caption(snap: dict) -> str:
 
     ls_val_str = f"{round(ls_score)}/100" if ls_score is not None else "н/д"
 
-    return (
+    caption = (
         f"<b>Ton Index (разбор)</b>: <b>{total}/100 ({label})</b>\n"
         f"💎 <b>GRAM:</b> ${price:.4f}\n"
         f"{btc_line}"
@@ -237,6 +250,7 @@ def build_detailed_caption(snap: dict) -> str:
         f"   {explain_gifts(gft, transfers, active, total_col)}\n\n"
         f"Создано: @AtlantCrypto24"
     )
+    return _fit_caption(caption)
 
 
 @dp.inline_query()
@@ -255,39 +269,29 @@ async def handle_inline(inline_query: types.InlineQuery):
     ts_raw = str(snap.get("ts", "latest"))
     ts_tag = "".join(ch for ch in ts_raw if ch.isalnum())[-16:] or "latest"
     photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png?v={ts_tag}"
+    thumb_url = f"{GITHUB_RAW_BASE}/fng_gauge.png"
     price_val = float(snap.get("price_usdt", 0.0) or 0.0)
     index_val = int(snap.get("index", 0) or 0)
     label_val = mood_label(index_val, capitalize=True)
 
-    preview_opts = LinkPreviewOptions(
-        is_disabled=False,
-        url=photo_url,
-        prefer_large_media=True,
-        show_above_text=True,
-    )
-
-    short_result = InlineQueryResultArticle(
+    short_result = InlineQueryResultPhoto(
         id=f"ton_idx_short_{ts_tag}",
+        photo_url=photo_url,
+        thumbnail_url=thumb_url,
         title=f"Короткий: Ton Index {index_val}/100 ({label_val})",
         description=f"GRAM: ${price_val:.4f} • 5 метрик + ярлыки настроений",
-        thumbnail_url=photo_url,
-        input_message_content=InputTextMessageContent(
-            message_text=build_short_caption(snap),
-            parse_mode="HTML",
-            link_preview_options=preview_opts,
-        ),
+        caption=build_short_caption(snap),
+        parse_mode="HTML",
     )
 
-    detailed_result = InlineQueryResultArticle(
+    detailed_result = InlineQueryResultPhoto(
         id=f"ton_idx_full_{ts_tag}",
+        photo_url=photo_url,
+        thumbnail_url=thumb_url,
         title=f"Расширенный: Ton Index {index_val}/100 ({label_val})",
         description="Разбор всех 5 показателей простым языком",
-        thumbnail_url=photo_url,
-        input_message_content=InputTextMessageContent(
-            message_text=build_detailed_caption(snap),
-            parse_mode="HTML",
-            link_preview_options=preview_opts,
-        ),
+        caption=build_detailed_caption(snap),
+        parse_mode="HTML",
     )
 
     try:
