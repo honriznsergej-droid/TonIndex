@@ -42,14 +42,14 @@ def ton_headers() -> dict:
 
 def label_for_index(val: int) -> str:
     if val < 25:
-        return "Экстремальный страх"
+        return "Сильный страх"
     if val < 45:
         return "Страх"
     if val < 56:
         return "Нейтрально"
     if val < 76:
         return "Жадность"
-    return "Экстремальная жадность"
+    return "Сильная жадность"
 
 
 async def safe_get_json(
@@ -593,9 +593,9 @@ def render_chart(history: list[dict], current_val: int, label: str, price: float
     segments = [
         (180, 144, "#172554"),
         (144, 108, "#1d4ed8"),
-        (108, 72,  "#0284c7"),
-        (72,  36,  "#00d8ff"),
-        (36,  0,   "#a5f3fc"),
+        (108, 72, "#0284c7"),
+        (72, 36, "#00d8ff"),
+        (36, 0, "#a5f3fc"),
     ]
     for a1, a2, col in segments:
         wedge = Wedge(
