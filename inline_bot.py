@@ -32,50 +32,48 @@ bot = Bot(token=TG_BOT_TOKEN)
 dp = Dispatcher()
 
 
-def mood_short(score: float | int | None) -> str:
+def mood_label(score: float | int | None, *, capitalize: bool = False) -> str:
     if score is None:
-        return "н/д"
+        return "Н/Д" if capitalize else "н/д"
     val = float(score)
-    if val < 20:
-        return "экстремальный страх"
-    if val < 35:
-        return "сильный страх"
-    if val < 45:
-        return "страх"
-    if val < 56:
-        return "нейтрально"
-    if val < 70:
-        return "жадность"
-    if val < 85:
-        return "сильная жадность"
-    return "экстремальная жадность"
+    if val < 25:
+        text = "сильный страх"
+    elif val < 45:
+        text = "страх"
+    elif val < 56:
+        text = "нейтрально"
+    elif val < 76:
+        text = "жадность"
+    else:
+        text = "сильная жадность"
+    return text.capitalize() if capitalize else text
 
 
 def explain_market(score: float | int | None, global_label: str) -> str:
     val = float(score if score is not None else 50)
     note = f" ({global_label})" if global_label else ""
     if val < 25:
-        return f"крипто-рынок в панике{note} — инвесторы массово выходят в кэш и ждут отката."
+        return f"крипто-рынок под сильным давлением{note} — инвесторы массово уходят в кэш и ждут отката."
     if val < 45:
         return f"настроения осторожные{note} — покупатели не спешат заходить на объём."
     if val < 56:
         return f"рынок в балансе{note} — явного перевеса быков или медведей нет."
-    if val < 75:
+    if val < 76:
         return f"аппетит к риску растёт{note} — участники охотнее берут альткоины."
-    return f"перегрев и эйфория{note} — рынок уязвим к резким фиксациям."
+    return f"рынок сильно перегрет{note} — растёт риск резких фиксаций."
 
 
 def explain_momentum(score: float | int | None) -> str:
     val = float(score if score is not None else 50)
-    if val < 30:
-        return "цена GRAM/TON просела за 14 дней, сильная перепроданность (возможен отскок)."
+    if val < 25:
+        return "цена GRAM/TON сильно просела за 14 дней, глубокая перепроданность (возможен отскок)."
     if val < 45:
         return "давление продавцов за 14 дней, покупатели пока защищают уровни без разворота."
     if val < 56:
         return "движение ровное, цена стабильна за 14 дней без явного тренда."
-    if val < 70:
+    if val < 76:
         return "здоровый восходящий импульс за 14 дней, покупатели ведут рынок вверх."
-    return "перегрев по цене за 14 дней (RSI > 70) — повышается риск локального отката."
+    return "сильный перегрев по цене за 14 дней (RSI > 70) — повышается риск локального отката."
 
 
 def explain_long_short(long_pct: float | None, score: float | int | None, count: int) -> str:
@@ -93,23 +91,29 @@ def explain_long_short(long_pct: float | None, score: float | int | None, count:
 def explain_tvl(score: float | int | None, tvl_usd: float) -> str:
     val = float(score if score is not None else 50)
     tvl_m = tvl_usd / 1e6
-    if val < 40:
+    if val < 25:
+        return f"ликвидность в DeFi-протоколах заметно просела (${tvl_m:.1f}M) — идёт активный отток капитала."
+    if val < 45:
         return f"ликвидность в DeFi-протоколах за неделю просела (${tvl_m:.1f}M) — капитал частично выводится."
-    if val < 60:
+    if val < 56:
         return f"объём заблокированных средств держится ровно (${tvl_m:.1f}M) — без резкого оттока."
-    return f"ликвидность в сети растёт (${tvl_m:.1f}M) — пользователи возвращают средства в DeFi."
+    if val < 76:
+        return f"ликвидность в сети растёт (${tvl_m:.1f}M) — пользователи возвращают средства в DeFi."
+    return f"резкий приток ликвидности в DeFi (${tvl_m:.1f}M) — капитал активно заходит в экосистему."
 
 
 def explain_gifts(score: float | int | None, transfers: int, active: int, total: int) -> str:
     val = float(score if score is not None else 50)
     act_note = f"{active}/{total} коллекций" if total else "коллекции"
-    if val >= 75:
-        return f"аномально высокая активность — {transfers} переводов и живые торги в {act_note}, комьюнити явно не спит."
-    if val >= 55:
-        return f"спрос на подарки выше среднего ({transfers} переводов, {act_note}) — вторичка поддерживает экосистему."
-    if val >= 35:
+    if val < 25:
+        return f"активность сильно просела ({transfers} переводов, {act_note}) — коллекционеры взяли паузу."
+    if val < 45:
+        return f"обороты ниже среднего ({transfers} переводов, {act_note}) — вторичка без импульса."
+    if val < 56:
         return f"обороты умеренные ({transfers} переводов, {act_note}) — рынок без всплесков."
-    return f"активность просела ({transfers} переводов, {act_note}) — коллекционеры взяли паузу."
+    if val < 76:
+        return f"спрос на подарки выше среднего ({transfers} переводов, {act_note}) — вторичка поддерживает экосистему."
+    return f"аномально высокая активность — {transfers} переводов и живые торги в {act_note}, комьюнити явно не спит."
 
 
 async def fetch_latest_snap() -> dict | None:
@@ -137,7 +141,7 @@ def format_ls_line(snap: dict, parts: dict) -> tuple[str, float | None, int]:
     if long_pct is not None and ls_score is not None:
         lp = float(long_pct)
         sp = 100.0 - lp
-        tag = mood_short(ls_score)
+        tag = mood_label(ls_score)
         return (
             f"- Лонг/Шорт: {lp:.0f}% / {sp:.0f}% ({round(ls_score)}/100, бирж: {cnt}) — {tag}",
             lp,
@@ -147,8 +151,8 @@ def format_ls_line(snap: dict, parts: dict) -> tuple[str, float | None, int]:
 
 
 def build_short_caption(snap: dict) -> str:
-    total = snap.get("index", 0)
-    label = snap.get("label", "")
+    total = int(snap.get("index", 0) or 0)
+    label = mood_label(total, capitalize=True)
     price = float(snap.get("price_usdt", 0.0) or 0.0)
     btc = float(snap.get("btc_price", 0.0) or 0.0)
     btc_pct = float(snap.get("btc_24h_pct", 0.0) or 0.0)
@@ -167,7 +171,7 @@ def build_short_caption(snap: dict) -> str:
 
     btc_line = f"BTC: ${btc:,.0f} ({btc_pct:+.2f}%)\n" if btc > 0 else ""
     market_line = (
-        f"- Общий рынок (F&G): {global_fng}/100 ({global_label}) — {mood_short(global_fng)}\n"
+        f"- Общий рынок (F&G): {global_fng}/100 ({global_label}) — {mood_label(global_fng)}\n"
         if global_fng is not None
         else ""
     )
@@ -178,17 +182,17 @@ def build_short_caption(snap: dict) -> str:
         f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
         f"{btc_line}"
         f"{market_line}"
-        f"- Цена / RSI (14д): {round(mom)}/100 — {mood_short(mom)}\n"
+        f"- Цена / RSI (14д): {round(mom)}/100 — {mood_label(mom)}\n"
         f"{ls_line}\n"
-        f"- TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M) — {mood_short(tvl)}\n"
-        f"- Ончейн-подарки: {round(gft)}/100 (тр. {transfers}, {active}/{total_col}) — {mood_short(gft)}\n\n"
+        f"- TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M) — {mood_label(tvl)}\n"
+        f"- Ончейн-подарки: {round(gft)}/100 (тр. {transfers}, {active}/{total_col}) — {mood_label(gft)}\n\n"
         f"Создано: @AtlantCrypto24"
     )
 
 
 def build_detailed_caption(snap: dict) -> str:
-    total = snap.get("index", 0)
-    label = snap.get("label", "")
+    total = int(snap.get("index", 0) or 0)
+    label = mood_label(total, capitalize=True)
     price = float(snap.get("price_usdt", 0.0) or 0.0)
     btc = float(snap.get("btc_price", 0.0) or 0.0)
     btc_pct = float(snap.get("btc_24h_pct", 0.0) or 0.0)
@@ -201,6 +205,7 @@ def build_detailed_caption(snap: dict) -> str:
     mom = parts.get("momentum", 50)
     tvl = parts.get("tvl", 50)
     gft = parts.get("gifts_onchain", 50)
+    ls_score = parts.get("long_short")
     transfers = int(gifts.get("transfers_4h", 0) or 0)
     active = int(gifts.get("active", 0) or 0)
     total_col = int(gifts.get("total", 0) or 0)
@@ -209,25 +214,26 @@ def build_detailed_caption(snap: dict) -> str:
     btc_line = f"BTC: ${btc:,.0f} ({btc_pct:+.2f}%)\n\n" if btc > 0 else "\n"
 
     market_block = (
-        f"1. <b>Общий рынок (F&G): {global_fng}/100</b> — {mood_short(global_fng)}\n"
+        f"1. <b>Общий рынок (F&G): {global_fng}/100</b> — {mood_label(global_fng)}\n"
         f"   {explain_market(global_fng, global_label)}\n"
         if global_fng is not None
         else ""
     )
+
+    ls_val_str = f"{round(ls_score)}/100" if ls_score is not None else "н/д"
 
     return (
         f"<b>Ton Index (разбор)</b>: <b>{total}/100 ({label})</b>\n"
         f"💎 <b>GRAM:</b> ${price:.4f}\n"
         f"{btc_line}"
         f"{market_block}"
-        f"2. <b>Цена / RSI (14д): {round(mom)}/100</b> — {mood_short(mom)}\n"
+        f"2. <b>Цена / RSI (14д): {round(mom)}/100</b> — {mood_label(mom)}\n"
         f"   {explain_momentum(mom)}\n"
-        f"3. <b>Лонг/Шорт: {round(parts.get('long_short', 50)) if parts.get('long_short') is not None else 'н/д'}/100</b>"
-        f" — {mood_short(parts.get('long_short'))}\n"
-        f"   {explain_long_short(long_pct, parts.get('long_short'), cnt)}\n"
-        f"4. <b>TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M)</b> — {mood_short(tvl)}\n"
+        f"3. <b>Лонг/Шорт: {ls_val_str}</b> — {mood_label(ls_score)}\n"
+        f"   {explain_long_short(long_pct, ls_score, cnt)}\n"
+        f"4. <b>TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M)</b> — {mood_label(tvl)}\n"
         f"   {explain_tvl(tvl, tvl_usd)}\n"
-        f"5. <b>Ончейн-подарки: {round(gft)}/100</b> — {mood_short(gft)}\n"
+        f"5. <b>Ончейн-подарки: {round(gft)}/100</b> — {mood_label(gft)}\n"
         f"   {explain_gifts(gft, transfers, active, total_col)}\n\n"
         f"Создано: @AtlantCrypto24"
     )
@@ -250,8 +256,8 @@ async def handle_inline(inline_query: types.InlineQuery):
     ts_tag = "".join(ch for ch in ts_raw if ch.isalnum())[-16:] or "latest"
     photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png?v={ts_tag}"
     price_val = float(snap.get("price_usdt", 0.0) or 0.0)
-    index_val = snap.get("index", 0)
-    label_val = snap.get("label", "")
+    index_val = int(snap.get("index", 0) or 0)
+    label_val = mood_label(index_val, capitalize=True)
 
     preview_opts = LinkPreviewOptions(
         is_disabled=False,
