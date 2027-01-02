@@ -12,6 +12,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+from matplotlib.patches import FancyBboxPatch, Wedge
+import numpy as np
 
 # ---------------------------------------------------------------------------
 # Конфигурация
@@ -216,7 +218,7 @@ async def fetch_momentum_and_price(
 
 
 # ---------------------------------------------------------------------------
-# 2. Long / Short Ratio (параллельный опрос + усреднение по ответившим)
+# 2. Long / Short Ratio
 # ---------------------------------------------------------------------------
 def _parse_okx_ls(data) -> tuple[float, float] | None:
     if not isinstance(data, dict) or data.get("code") != "0":
@@ -500,39 +502,175 @@ async def fetch_gifts_onchain_fast(
 
 
 # ---------------------------------------------------------------------------
-# 6. Отрисовка графика fng_gauge.png
+# 6. Отрисовка неоновой инфографики (fng_gauge.png)
 # ---------------------------------------------------------------------------
 def render_chart(history: list[dict], current_val: int, label: str, price: float) -> None:
     plt.style.use("dark_background")
-    fig, ax = plt.subplots(figsize=(10, 4.8), facecolor="#0d1117")
-    ax.set_facecolor("#0d1117")
 
-    dates = [datetime.fromisoformat(h["ts"].replace("Z", "+00:00")) for h in history[-60:]]
-    values = [int(h["index"]) for h in history[-60:]]
+    # Холст 1200 x 640
+    fig = plt.figure(figsize=(12, 6.4), facecolor="#060b16")
+    ax = fig.add_axes([0, 0, 1, 1])
+    ax.set_xlim(0, 1200)
+    ax.set_ylim(0, 640)
+    ax.axis("off")
+    ax.set_facecolor("#060b16")
 
-    line_color = "#ff4d4f" if current_val < 45 else ("#fadb14" if current_val < 56 else "#52c41a")
-    ax.plot(dates, values, color=line_color, linewidth=2.4, marker="o", markersize=4)
-    ax.fill_between(dates, values, 0, color=line_color, alpha=0.14)
-    ax.axhline(50, color="#6e7681", linestyle=":", linewidth=1.2)
-
-    ax.set_ylim(0, 100)
-    ax.grid(color="#21262d", linewidth=0.8)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
-    fig.autofmt_xdate(rotation=25)
-
-    ax.set_title(
-        f"Ton Index: {current_val}/100 ({label}) | GRAM: ${price:.4f}",
-        color="white",
-        fontsize=12,
-        pad=12,
+    # Мягкий неоновый градиент на фоне (свечение в стиле GRAM)
+    glow_ax = fig.add_axes([0.0, 0.25, 1.0, 0.75])
+    glow_ax.axis("off")
+    yy, xx = np.mgrid[0:1:200j, 0:1:300j]
+    glow = np.exp(-((xx - 0.28) ** 2 / 0.045 + (yy - 0.62) ** 2 / 0.09)) * 0.22
+    glow_ax.imshow(
+        glow,
+        extent=[0, 1, 0, 1],
+        origin="lower",
+        cmap="Blues",
+        alpha=0.55,
+        aspect="auto",
     )
-    plt.tight_layout()
-    plt.savefig(CHART_FILE, dpi=140, facecolor="#0d1117")
+
+    def draw_card(x, y, w, h, edge="#144b78", fill="#0b1528", alpha=0.92):
+        patch = FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle="round,pad=0,rounding_size=18",
+            linewidth=1.4,
+            edgecolor=edge,
+            facecolor=fill,
+            alpha=alpha,
+        )
+        ax.add_patch(patch)
+
+    # 1. Шапка
+    draw_card(24, 566, 1152, 52, edge="#144b78", fill="#091324", alpha=0.95)
+    # Иконка-бриллиант в стиле TON (символы Юникода или кастомная отрисовка)
+    ax.text(46, 592, "💎 TON INDEX", color="#00d8ff", fontsize=15, fontweight="bold", va="center")
+    ax.text(195, 592, "• Индекс страха и жадности блокчейна TON", color="#7dd3fc", fontsize=11.5, va="center")
+    
+    ts_str = ""
+    if history:
+        ts_str = str(history[-1].get("ts", ""))[:16].replace("T", " ") + " UTC"
+    ax.text(1154, 592, "@AtlantCrypto24" + (f"  |  {ts_str}" if ts_str else ""),
+            color="#64748b", fontsize=11, va="center", ha="right")
+
+    # 2. Левый блок: неоновый спидометр
+    draw_card(24, 244, 430, 304, edge="#19679c", fill="#0a162a", alpha=0.95)
+
+    cx, cy = 239, 345
+    r_outer, r_inner = 138, 104
+
+    # Дуга градиента настроений (от тёмно-синего страха до яркого бирюзового)
+    segments = [
+        (180, 144, "#1d4ed8"),
+        (144, 108, "#0284c7"),
+        (108, 72,  "#00d8ff"),
+        (72,  36,  "#22d3ee"),
+        (36,  0,   "#67e8f9"),
+    ]
+    for a1, a2, col in segments:
+        wedge = Wedge((cx, cy), r_outer, a2, a1, width=r_outer - r_inner,
+                      facecolor=col, edgecolor="#060b16", linewidth=2, alpha=0.88)
+        ax.add_patch(wedge)
+
+    # Стрелка индекса
+    val = clamp(current_val, 0, 100)
+    angle_deg = 180.0 - (val / 100.0) * 180.0
+    angle_rad = np.deg2rad(angle_deg)
+    nx = cx + (r_outer - 10) * np.cos(angle_rad)
+    ny = cy + (r_outer - 10) * np.sin(angle_rad)
+    
+    # Свечение стрелки + тело
+    ax.plot([cx, nx], [cy, ny], color="#00f0ff", linewidth=9, alpha=0.25, solid_capstyle="round", zorder=5)
+    ax.plot([cx, nx], [cy, ny], color="#e0f2fe", linewidth=3.8, solid_capstyle="round", zorder=6)
+    ax.scatter([cx], [cy], s=130, color="#00e5ff", edgecolors="#060b16", linewidth=2.5, zorder=7)
+
+    # Число в центре спидометра
+    ax.text(cx, cy + 50, f"{int(round(val))}", color="#ffffff", fontsize=44,
+            fontweight="bold", ha="center", va="center", zorder=8)
+    ax.text(cx, cy + 14, "/ 100", color="#7dd3fc", fontsize=13, ha="center", va="center", zorder=8)
+    ax.text(cx, 276, label.upper(), color="#00d8ff", fontsize=14.5, fontweight="bold", ha="center", va="center")
+
+    # 3. Правый блок: 5 метрик + курсы
+    draw_card(474, 244, 702, 304, edge="#174d7a", fill="#0a162a", alpha=0.95)
+
+    last = history[-1] if history else {}
+    parts = last.get("parts") or {}
+    btc = float(last.get("btc_price", 0.0) or 0.0)
+    btc_pct = float(last.get("btc_24h_pct", 0.0) or 0.0)
+    tvl_m = float(last.get("tvl_usd", 0.0) or 0.0) / 1e6
+    gifts = last.get("gifts_onchain") or {}
+
+    ax.text(498, 518, f"💎 GRAM: ${price:.4f}", color="#00d8ff", fontsize=14.5, fontweight="bold")
+    if btc > 0:
+        sign = "+" if btc_pct >= 0 else ""
+        ax.text(1152, 518, f"BTC: ${btc:,.0f} ({sign}{btc_pct:.2f}%)",
+                color="#bae6fd", fontsize=12.5, ha="right")
+
+    metrics = [
+        ("Общий рынок (F&G)", parts.get("market", 50), ""),
+        ("Цена / RSI (14д)",  parts.get("momentum", 50), ""),
+        ("Лонг/Шорт",         parts.get("long_short", 50), ""),
+        ("TVL (7д)",          parts.get("tvl", 50), f"${tvl_m:.1f}M"),
+        ("Ончейн-подарки",    parts.get("gifts_onchain", 50), f"тр. {gifts.get('transfers_4h', 0)}"),
+    ]
+
+    y_top = 472
+    row_gap = 46
+    for idx, (m_label, m_val, extra) in enumerate(metrics):
+        y = y_top - idx * row_gap
+        v = clamp(float(m_val if m_val is not None else 50), 0, 100)
+        suffix = f"  ({extra})" if extra else ""
+        ax.text(498, y, m_label, color="#cbd5e1", fontsize=12, va="center")
+        ax.text(1152, y, f"{round(v)}/100{suffix}", color="#7dd3fc", fontsize=11.5, va="center", ha="right")
+
+        # Фоновый трек полоски
+        bar_x, bar_w, bar_h = 675, 365, 9
+        ax.add_patch(FancyBboxPatch(
+            (bar_x, y - bar_h / 2), bar_w, bar_h,
+            boxstyle="round,pad=0,rounding_size=4",
+            linewidth=0, facecolor="#11243d"
+        ))
+        fill_w = max(8.0, bar_w * (v / 100.0))
+        bar_col = "#00e5ff" if v >= 45 else "#2563eb"
+        ax.add_patch(FancyBboxPatch(
+            (bar_x, y - bar_h / 2), fill_w, bar_h,
+            boxstyle="round,pad=0,rounding_size=4",
+            linewidth=0, facecolor=bar_col
+        ))
+
+    # 4. Нижний блок: график истории
+    draw_card(24, 24, 1152, 200, edge="#174d7a", fill="#0a162a", alpha=0.95)
+    chart_ax = fig.add_axes([0.065, 0.08, 0.89, 0.22])
+    chart_ax.set_facecolor("#0a162a")
+
+    if history:
+        dates = [datetime.fromisoformat(h["ts"].replace("Z", "+00:00")) for h in history[-60:]]
+        values = [int(h["index"]) for h in history[-60:]]
+        chart_ax.plot(dates, values, color="#00f0ff", linewidth=2.5)
+        chart_ax.plot(dates, values, color="#38bdf8", linewidth=6.5, alpha=0.18)
+        chart_ax.fill_between(dates, values, 0, color="#00d8ff", alpha=0.12)
+        chart_ax.axhline(50, color="#38bdf8", linestyle="--", linewidth=0.9, alpha=0.4)
+        chart_ax.scatter([dates[-1]], [values[-1]], color="#ffffff", edgecolors="#00f0ff",
+                         linewidth=2.2, s=40, zorder=5)
+        chart_ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
+        chart_ax.tick_params(axis="x", colors="#7dd3fc", labelsize=8.5)
+
+    chart_ax.set_ylim(0, 100)
+    chart_ax.set_yticks([0, 50, 100])
+    chart_ax.tick_params(axis="y", colors="#7dd3fc", labelsize=8.5)
+    chart_ax.grid(color="#153252", linewidth=0.6, alpha=0.6)
+    for spine in ("top", "right"):
+        chart_ax.spines[spine].set_visible(False)
+    for spine in ("bottom", "left"):
+        chart_ax.spines[spine].set_color("#1e4976")
+
+    plt.savefig(CHART_FILE, dpi=150, facecolor="#060b16")
     plt.close(fig)
 
 
 # ---------------------------------------------------------------------------
-# Точка входа (только сбор данных и график; публикация — через inline_bot.py)
+# Точка входа
 # ---------------------------------------------------------------------------
 async def main() -> None:
     history: list[dict] = load_json(DATA_FILE, [])
