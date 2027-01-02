@@ -24,9 +24,6 @@ CHART_FILE = BASE_DIR / "fng_gauge.png"
 TONCENTER_BASE = "https://toncenter.com/api/v3"
 TONCENTER_API_KEY = os.getenv("TONCENTER_API_KEY", "").strip()
 
-TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
-TG_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
-
 LOOKBACK_HOURS = int(os.getenv("LOOKBACK_HOURS", "4"))
 MAX_HISTORY = 365
 
@@ -534,25 +531,8 @@ def render_chart(history: list[dict], current_val: int, label: str, price: float
     plt.close(fig)
 
 
-async def send_telegram_photo(session: aiohttp.ClientSession, caption: str) -> None:
-    if not TG_BOT_TOKEN or not TG_CHAT_ID or not CHART_FILE.exists():
-        return
-    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto"
-    form = aiohttp.FormData()
-    form.add_field("chat_id", TG_CHAT_ID)
-    form.add_field("caption", caption)
-    form.add_field("parse_mode", "HTML")
-    with open(CHART_FILE, "rb") as f:
-        form.add_field("photo", f, filename="fng_gauge.png", content_type="image/png")
-        try:
-            async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=30)):
-                pass
-        except Exception:
-            pass
-
-
 # ---------------------------------------------------------------------------
-# Точка входа
+# Точка входа (только сбор данных и график; публикация — через inline_bot.py)
 # ---------------------------------------------------------------------------
 async def main() -> None:
     history: list[dict] = load_json(DATA_FILE, [])
@@ -643,37 +623,6 @@ async def main() -> None:
         save_json(DATA_FILE, history)
 
         render_chart(history, total, label, price)
-
-        btc_line = f"₿ <b>BTC:</b> ${btc_price:,.0f} ({btc_24h:+.2f}%)\n" if btc_price > 0 else ""
-        market_line = (
-            f"• Общий рынок (F&G): {global_fng}/100 ({global_label})\n"
-            if global_fng is not None
-            else ""
-        )
-        if ls_score_raw is not None and long_pct is not None:
-            short_pct = 100.0 - long_pct
-            src_cnt = ls_meta.get("count", 0)
-            ls_line = (
-                f"• Лонг/Шорт: {long_pct:.0f}% / {short_pct:.0f}% "
-                f"({round(ls_score_raw)}/100, бирж: {src_cnt})\n"
-            )
-        else:
-            ls_line = "• Лонг/Шорт: н/д (вес перераспределён)\n"
-
-        caption = (
-            f"<b>Ton Index: {total}/100</b> ({label})\n"
-            f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
-            f"{btc_line}"
-            f"{market_line}"
-            f"• Цена / RSI: {round(mom_score)}/100\n"
-            f"{ls_line}"
-            f"• TVL (7д): {round(tvl_score)}/100 (${tvl_usd/1e6:.1f}M)\n"
-            f"• Ончейн-подарки: {round(gifts_score)}/100 "
-            f"(тр. {gifts_meta['transfers_4h']}, сейлы {gifts_meta['sales_snap']}, "
-            f"{gifts_meta['active']}/{gifts_meta['total']})"
-        )
-
-        await send_telegram_photo(session, caption)
 
 
 if __name__ == "__main__":
