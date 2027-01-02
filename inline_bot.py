@@ -1,9 +1,17 @@
 import asyncio
+import logging
 import os
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
-from aiogram.types import InlineQueryResultPhoto
+from aiogram.types import (
+    InlineQueryResultArticle,
+    InlineQueryResultPhoto,
+    InputTextMessageContent,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("ton_inline_bot")
 
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
 GITHUB_RAW_BASE = os.getenv(
@@ -25,12 +33,14 @@ async def fetch_latest_snap() -> dict | None:
         try:
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status != 200:
+                    log.warning("data.json http_status=%s url=%s", resp.status, url)
                     return None
                 data = await resp.json(content_type=None)
                 if isinstance(data, list) and data:
                     return data[-1]
-        except Exception:
-            return None
+                log.warning("data.json unexpected_format type=%s", type(data).__name__)
+        except Exception as exc:
+            log.warning("data.json fetch_err=%s", exc)
     return None
 
 
@@ -88,26 +98,46 @@ def build_caption(snap: dict) -> str:
 
 @dp.inline_query()
 async def handle_inline(inline_query: types.InlineQuery):
+    log.info("inline_query id=%s from=%s query=%r", inline_query.id, inline_query.from_user.id, inline_query.query)
     snap = await fetch_latest_snap()
     if not snap:
         await inline_query.answer([], cache_time=5, is_personal=True)
         return
 
     caption = build_caption(snap)
-    ts_tag = str(snap.get("ts", "")).replace(":", "").replace("+", "")
-    photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png?t={ts_tag}"
+    ts_raw = str(snap.get("ts", "latest"))
+    ts_tag = "".join(ch for ch in ts_raw if ch.isalnum())[-16:] or "latest"
+    photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png"
+    price_val = float(snap.get("price_usdt", 0.0) or 0.0)
+    index_val = snap.get("index", 0)
+    label_val = snap.get("label", "")
 
-    result = InlineQueryResultPhoto(
-        id=f"ton_index_{ts_tag or 'latest'}",
+    photo_result = InlineQueryResultPhoto(
+        id=f"ton_idx_img_{ts_tag}",
         photo_url=photo_url,
         thumbnail_url=photo_url,
-        title=f"Ton Index: {snap.get('index', 0)}/100 ({snap.get('label', '')})",
-        description=f"GRAM: ${float(snap.get('price_usdt', 0.0) or 0.0):.4f} — нажми, чтобы отправить",
+        title=f"Ton Index: {index_val}/100 ({label_val})",
+        description=f"GRAM: ${price_val:.4f} — нажми, чтобы отправить с графиком",
         caption=caption,
         parse_mode="HTML",
     )
 
-    await inline_query.answer([result], cache_time=10, is_personal=True)
+    article_result = InlineQueryResultArticle(
+        id=f"ton_idx_txt_{ts_tag}",
+        title=f"Ton Index (текст): {index_val}/100 ({label_val})",
+        description="Фолбэк без превью картинки",
+        thumbnail_url=photo_url,
+        input_message_content=InputTextMessageContent(
+            message_text=f"{caption}\n\n📊 {photo_url}",
+            parse_mode="HTML",
+        ),
+    )
+
+    try:
+        await inline_query.answer([photo_result, article_result], cache_time=5, is_personal=True)
+        log.info("inline_answered id=%s ts=%s", inline_query.id, ts_tag)
+    except Exception as exc:
+        log.exception("inline_answer_err id=%s: %s", inline_query.id, exc)
 
 
 async def start_health_server() -> web.AppRunner:
@@ -122,12 +152,14 @@ async def start_health_server() -> web.AppRunner:
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
+    log.info("health_server listening on 0.0.0.0:%s", PORT)
     return runner
 
 
 async def main():
     runner = await start_health_server()
     try:
+        log.info("starting polling github_raw_base=%s", GITHUB_RAW_BASE)
         await dp.start_polling(bot)
     finally:
         await runner.cleanup()
