@@ -4,20 +4,21 @@ import os
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
-from aiogram.types import (
-    InlineQueryResultArticle,
-    InlineQueryResultPhoto,
-    InputTextMessageContent,
-)
+from aiogram.types import InlineQueryResultPhoto
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("ton_inline_bot")
 
 TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
-GITHUB_RAW_BASE = os.getenv(
+RAW_GITHUB_RAW_BASE = os.getenv(
     "GITHUB_RAW_BASE",
     "https://raw.githubusercontent.com/honriznsergej-droid/TonIndex/main",
-).rstrip("/")
+).strip()
+
+if RAW_GITHUB_RAW_BASE.startswith("GITHUB_RAW_BASE="):
+    RAW_GITHUB_RAW_BASE = RAW_GITHUB_RAW_BASE.split("=", 1)[1].strip()
+
+GITHUB_RAW_BASE = RAW_GITHUB_RAW_BASE.rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 
 if not TG_BOT_TOKEN:
@@ -25,6 +26,86 @@ if not TG_BOT_TOKEN:
 
 bot = Bot(token=TG_BOT_TOKEN)
 dp = Dispatcher()
+
+
+def mood_short(score: float | int | None) -> str:
+    if score is None:
+        return "н/д"
+    val = float(score)
+    if val < 20:
+        return "экстремальный страх"
+    if val < 35:
+        return "сильный страх"
+    if val < 45:
+        return "страх"
+    if val < 56:
+        return "нейтрально"
+    if val < 70:
+        return "жадность"
+    if val < 85:
+        return "сильная жадность"
+    return "экстремальная жадность"
+
+
+def explain_market(score: float | int | None, global_label: str) -> str:
+    val = float(score if score is not None else 50)
+    note = f" ({global_label})" if global_label else ""
+    if val < 25:
+        return f"крипто-рынок в панике{note} — инвесторы массово выходят в кэш и ждут отката."
+    if val < 45:
+        return f"настроения осторожные{note} — покупатели не спешат заходить на объём."
+    if val < 56:
+        return f"рынок в балансе{note} — явного перевеса быков или медведей нет."
+    if val < 75:
+        return f"аппетит к риску растёт{note} — участники охотнее берут альткоины."
+    return f"перегрев и эйфория{note} — рынок уязвим к резким фиксациям."
+
+
+def explain_momentum(score: float | int | None) -> str:
+    val = float(score if score is not None else 50)
+    if val < 30:
+        return "цена сильно просела, импульс слабый, но возможен отскок от перепроданности."
+    if val < 45:
+        return "давление продавцов сохраняется, buyers пока защищают уровни без разворота."
+    if val < 56:
+        return "движение ровное, тренд ещё не оформился."
+    if val < 70:
+        return "импульс на стороне покупателей, тренд здоровый."
+    return "перегрев по цене и RSI — риск локальной коррекции выше обычного."
+
+
+def explain_long_short(long_pct: float | None, score: float | int | None, count: int) -> str:
+    if long_pct is None:
+        return "данных по плечам пока нет."
+    short_pct = 100.0 - float(long_pct)
+    src_note = f"по {count} бирж." if count else "по биржам"
+    if short_pct >= 60:
+        return f"в деривативах перевес шортов ({short_pct:.0f}%, {src_note}) — толпа ждёт падения, но при росте возможен сквиз."
+    if long_pct >= 60:
+        return f"перевес лонгов ({long_pct:.0f}%, {src_note}) — плечи загружены в рост, выше риск каскада ликвидаций."
+    return f"позиции лонгистов и шортистов примерно уравновешены ({src_note})."
+
+
+def explain_tvl(score: float | int | None, tvl_usd: float) -> str:
+    val = float(score if score is not None else 50)
+    tvl_m = tvl_usd / 1e6
+    if val < 40:
+        return f"ликвидность в протоколах сети за неделю просела (${tvl_m:.1f}M) — капитал частично выводится."
+    if val < 60:
+        return f"объём заблокированных средств держится ровно (${tvl_m:.1f}M) — без резкого оттока."
+    return f"ликвидность в сети растёт (${tvl_m:.1f}M) — пользователи возвращают средства в DeFi."
+
+
+def explain_gifts(score: float | int | None, transfers: int, active: int, total: int) -> str:
+    val = float(score if score is not None else 50)
+    act_note = f"{active}/{total} коллекций" if total else "коллекции"
+    if val >= 75:
+        return f"аномально высокая активность — {transfers} переводов и живые торги в {act_note}, комьюнити явно не спит."
+    if val >= 55:
+        return f"спрос на подарки выше среднего ({transfers} переводов, {act_note}) — вторичка поддерживает экосистему."
+    if val >= 35:
+        return f"обороты умеренные ({transfers} переводов, {act_note}) — рынок без всплесков."
+    return f"активность просела ({transfers} переводов, {act_note}) — коллекционеры взяли паузу."
 
 
 async def fetch_latest_snap() -> dict | None:
@@ -44,7 +125,24 @@ async def fetch_latest_snap() -> dict | None:
     return None
 
 
-def build_caption(snap: dict) -> str:
+def format_ls_line(snap: dict, parts: dict) -> tuple[str, float | None, int]:
+    long_pct = snap.get("long_pct")
+    ls_score = parts.get("long_short")
+    ls_meta = (snap.get("sources") or {}).get("long_short") or {}
+    cnt = int(ls_meta.get("count", 0) or 0)
+    if long_pct is not None and ls_score is not None:
+        lp = float(long_pct)
+        sp = 100.0 - lp
+        tag = mood_short(ls_score)
+        return (
+            f"- Лонг/Шорт: {lp:.0f}% / {sp:.0f}% ({round(ls_score)}/100, бирж: {cnt}) — {tag}",
+            lp,
+            cnt,
+        )
+    return "- Лонг/Шорт: н/д", None, cnt
+
+
+def build_short_caption(snap: dict) -> str:
     total = snap.get("index", 0)
     label = snap.get("label", "")
     price = float(snap.get("price_usdt", 0.0) or 0.0)
@@ -55,56 +153,95 @@ def build_caption(snap: dict) -> str:
     tvl_usd = float(snap.get("tvl_usd", 0.0) or 0.0)
     parts = snap.get("parts") or {}
     gifts = snap.get("gifts_onchain") or {}
-    ls_meta = (snap.get("sources") or {}).get("long_short") or {}
-    long_pct = snap.get("long_pct")
-    extremes = snap.get("price_extremes") or {}
 
-    dd_ath = extremes.get("drawdown_from_ath_pct")
-    above_atl = extremes.get("above_atl_pct")
-    extremes_note = ""
-    if dd_ath is not None and above_atl is not None:
-        extremes_note = f" ({dd_ath:+.1f}% от ATH, {above_atl:+.1f}% от ATL)"
-    elif dd_ath is not None:
-        extremes_note = f" ({dd_ath:+.1f}% от ATH)"
+    mom = parts.get("momentum", 50)
+    tvl = parts.get("tvl", 50)
+    gft = parts.get("gifts_onchain", 50)
+    transfers = int(gifts.get("transfers_4h", 0) or 0)
+    active = int(gifts.get("active", 0) or 0)
+    total_col = int(gifts.get("total", 0) or 0)
 
-    btc_line = f"₿ <b>BTC:</b> ${btc:,.0f} ({btc_pct:+.2f}%)\n" if btc > 0 else ""
+    btc_line = f"BTC: ${btc:,.0f} ({btc_pct:+.2f}%)\n" if btc > 0 else ""
     market_line = (
-        f"• Общий рынок (F&G): {global_fng}/100 ({global_label})\n"
+        f"- Общий рынок (F&G): {global_fng}/100 ({global_label}) — {mood_short(global_fng)}\n"
         if global_fng is not None
         else ""
     )
-    if long_pct is not None and parts.get("long_short") is not None:
-        short_pct = 100.0 - float(long_pct)
-        cnt = ls_meta.get("count", 0)
-        ls_line = (
-            f"• Лонг/Шорт: {float(long_pct):.0f}% / {short_pct:.0f}% "
-            f"({round(parts['long_short'])}/100, бирж: {cnt})\n"
-        )
-    else:
-        ls_line = "• Лонг/Шорт: н/д\n"
+    ls_line, _, _ = format_ls_line(snap, parts)
 
     return (
-        f"<b>Ton Index: {total}/100</b> ({label})\n"
-        f"💎 <b>Курс GRAM:</b> ${price:.4f}{extremes_note}\n\n"
+        f"<b>Ton Index</b>, Индекс страха и жадности в экосистеме Ton: <b>{total}/100 ({label})</b>\n"
+        f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
         f"{btc_line}"
         f"{market_line}"
-        f"• Цена / RSI: {round(parts.get('momentum', 50))}/100\n"
-        f"{ls_line}"
-        f"• TVL (7д): {round(parts.get('tvl', 50))}/100 (${tvl_usd/1e6:.1f}M)\n"
-        f"• Ончейн-подарки: {round(parts.get('gifts_onchain', 50))}/100 "
-        f"(тр. {gifts.get('transfers_4h', 0)}, {gifts.get('active', 0)}/{gifts.get('total', 0)})"
+        f"- Цена / RSI: {round(mom)}/100 — {mood_short(mom)}\n"
+        f"{ls_line}\n"
+        f"- TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M) — {mood_short(tvl)}\n"
+        f"- Ончейн-подарки: {round(gft)}/100 (тр. {transfers}, {active}/{total_col}) — {mood_short(gft)}\n\n"
+        f"Создано: @AtlantCrypto24"
+    )
+
+
+def build_detailed_caption(snap: dict) -> str:
+    total = snap.get("index", 0)
+    label = snap.get("label", "")
+    price = float(snap.get("price_usdt", 0.0) or 0.0)
+    btc = float(snap.get("btc_price", 0.0) or 0.0)
+    btc_pct = float(snap.get("btc_24h_pct", 0.0) or 0.0)
+    global_fng = snap.get("global_fng")
+    global_label = snap.get("global_label", "")
+    tvl_usd = float(snap.get("tvl_usd", 0.0) or 0.0)
+    parts = snap.get("parts") or {}
+    gifts = snap.get("gifts_onchain") or {}
+
+    mom = parts.get("momentum", 50)
+    tvl = parts.get("tvl", 50)
+    gft = parts.get("gifts_onchain", 50)
+    transfers = int(gifts.get("transfers_4h", 0) or 0)
+    active = int(gifts.get("active", 0) or 0)
+    total_col = int(gifts.get("total", 0) or 0)
+
+    _, long_pct, cnt = format_ls_line(snap, parts)
+    btc_line = f"BTC: ${btc:,.0f} ({btc_pct:+.2f}%)\n\n" if btc > 0 else "\n"
+
+    market_block = (
+        f"1. <b>Общий рынок (F&G): {global_fng}/100</b> — {mood_short(global_fng)}\n"
+        f"   {explain_market(global_fng, global_label)}\n"
+        if global_fng is not None
+        else ""
+    )
+
+    return (
+        f"<b>Ton Index (разбор)</b>: <b>{total}/100 ({label})</b>\n"
+        f"💎 <b>GRAM:</b> ${price:.4f}\n"
+        f"{btc_line}"
+        f"{market_block}"
+        f"2. <b>Цена / RSI: {round(mom)}/100</b> — {mood_short(mom)}\n"
+        f"   {explain_momentum(mom)}\n"
+        f"3. <b>Лонг/Шорт: {round(parts.get('long_short', 50)) if parts.get('long_short') is not None else 'н/д'}/100</b>"
+        f" — {mood_short(parts.get('long_short'))}\n"
+        f"   {explain_long_short(long_pct, parts.get('long_short'), cnt)}\n"
+        f"4. <b>TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M)</b> — {mood_short(tvl)}\n"
+        f"   {explain_tvl(tvl, tvl_usd)}\n"
+        f"5. <b>Ончейн-подарки: {round(gft)}/100</b> — {mood_short(gft)}\n"
+        f"   {explain_gifts(gft, transfers, active, total_col)}\n\n"
+        f"Создано: @AtlantCrypto24"
     )
 
 
 @dp.inline_query()
 async def handle_inline(inline_query: types.InlineQuery):
-    log.info("inline_query id=%s from=%s query=%r", inline_query.id, inline_query.from_user.id, inline_query.query)
+    log.info(
+        "inline_query id=%s from=%s query=%r",
+        inline_query.id,
+        inline_query.from_user.id,
+        inline_query.query,
+    )
     snap = await fetch_latest_snap()
     if not snap:
         await inline_query.answer([], cache_time=5, is_personal=True)
         return
 
-    caption = build_caption(snap)
     ts_raw = str(snap.get("ts", "latest"))
     ts_tag = "".join(ch for ch in ts_raw if ch.isalnum())[-16:] or "latest"
     photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png"
@@ -112,29 +249,28 @@ async def handle_inline(inline_query: types.InlineQuery):
     index_val = snap.get("index", 0)
     label_val = snap.get("label", "")
 
-    photo_result = InlineQueryResultPhoto(
-        id=f"ton_idx_img_{ts_tag}",
+    short_result = InlineQueryResultPhoto(
+        id=f"ton_idx_short_{ts_tag}",
         photo_url=photo_url,
         thumbnail_url=photo_url,
-        title=f"Ton Index: {index_val}/100 ({label_val})",
-        description=f"GRAM: ${price_val:.4f} — нажми, чтобы отправить с графиком",
-        caption=caption,
+        title=f"Индекс страха и жадности в экосистеме Ton: {index_val}/100 ({label_val})",
+        description=f"Короткая карточка • GRAM: ${price_val:.4f}",
+        caption=build_short_caption(snap),
         parse_mode="HTML",
     )
 
-    article_result = InlineQueryResultArticle(
-        id=f"ton_idx_txt_{ts_tag}",
-        title=f"Ton Index (текст): {index_val}/100 ({label_val})",
-        description="Фолбэк без превью картинки",
+    detailed_result = InlineQueryResultPhoto(
+        id=f"ton_idx_full_{ts_tag}",
+        photo_url=photo_url,
         thumbnail_url=photo_url,
-        input_message_content=InputTextMessageContent(
-            message_text=f"{caption}\n\n📊 {photo_url}",
-            parse_mode="HTML",
-        ),
+        title=f"Ton Index (расширенный): {index_val}/100 ({label_val})",
+        description="Разбор всех 5 показателей простым языком + график",
+        caption=build_detailed_caption(snap),
+        parse_mode="HTML",
     )
 
     try:
-        await inline_query.answer([photo_result, article_result], cache_time=5, is_personal=True)
+        await inline_query.answer([short_result, detailed_result], cache_time=5, is_personal=True)
         log.info("inline_answered id=%s ts=%s", inline_query.id, ts_tag)
     except Exception as exc:
         log.exception("inline_answer_err id=%s: %s", inline_query.id, exc)
