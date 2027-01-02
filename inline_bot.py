@@ -68,14 +68,14 @@ def explain_market(score: float | int | None, global_label: str) -> str:
 def explain_momentum(score: float | int | None) -> str:
     val = float(score if score is not None else 50)
     if val < 30:
-        return "цена сильно просела, импульс слабый, но возможен отскок от перепроданности."
+        return "цена GRAM/TON просела за 14 дней, сильная перепроданность (возможен отскок)."
     if val < 45:
-        return "давление продавцов сохраняется, покупатели пока защищают уровни без разворота."
+        return "давление продавцов за 14 дней, покупатели пока защищают уровни без разворота."
     if val < 56:
-        return "движение ровное, тренд ещё не оформился."
+        return "движение ровное, цена стабильна за 14 дней без явного тренда."
     if val < 70:
-        return "импульс на стороне покупателей, тренд здоровый."
-    return "перегрев по цене и RSI — риск локальной коррекции выше обычного."
+        return "здоровый восходящий импульс за 14 дней, покупатели ведут рынок вверх."
+    return "перегрев по цене за 14 дней (RSI > 70) — повышается риск локального отката."
 
 
 def explain_long_short(long_pct: float | None, score: float | int | None, count: int) -> str:
@@ -94,7 +94,7 @@ def explain_tvl(score: float | int | None, tvl_usd: float) -> str:
     val = float(score if score is not None else 50)
     tvl_m = tvl_usd / 1e6
     if val < 40:
-        return f"ликвидность в протоколах сети за неделю просела (${tvl_m:.1f}M) — капитал частично выводится."
+        return f"ликвидность в DeFi-протоколах за неделю просела (${tvl_m:.1f}M) — капитал частично выводится."
     if val < 60:
         return f"объём заблокированных средств держится ровно (${tvl_m:.1f}M) — без резкого оттока."
     return f"ликвидность в сети растёт (${tvl_m:.1f}M) — пользователи возвращают средства в DeFi."
@@ -178,7 +178,7 @@ def build_short_caption(snap: dict) -> str:
         f"💎 <b>Курс GRAM:</b> ${price:.4f}\n\n"
         f"{btc_line}"
         f"{market_line}"
-        f"- Цена / RSI: {round(mom)}/100 — {mood_short(mom)}\n"
+        f"- Цена / RSI (14д): {round(mom)}/100 — {mood_short(mom)}\n"
         f"{ls_line}\n"
         f"- TVL (7д): {round(tvl)}/100 (${tvl_usd/1e6:.1f}M) — {mood_short(tvl)}\n"
         f"- Ончейн-подарки: {round(gft)}/100 (тр. {transfers}, {active}/{total_col}) — {mood_short(gft)}\n\n"
@@ -220,7 +220,7 @@ def build_detailed_caption(snap: dict) -> str:
         f"💎 <b>GRAM:</b> ${price:.4f}\n"
         f"{btc_line}"
         f"{market_block}"
-        f"2. <b>Цена / RSI: {round(mom)}/100</b> — {mood_short(mom)}\n"
+        f"2. <b>Цена / RSI (14д): {round(mom)}/100</b> — {mood_short(mom)}\n"
         f"   {explain_momentum(mom)}\n"
         f"3. <b>Лонг/Шорт: {round(parts.get('long_short', 50)) if parts.get('long_short') is not None else 'н/д'}/100</b>"
         f" — {mood_short(parts.get('long_short'))}\n"
@@ -248,7 +248,7 @@ async def handle_inline(inline_query: types.InlineQuery):
 
     ts_raw = str(snap.get("ts", "latest"))
     ts_tag = "".join(ch for ch in ts_raw if ch.isalnum())[-16:] or "latest"
-    photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png"
+    photo_url = f"{GITHUB_RAW_BASE}/fng_gauge.png?v={ts_tag}"
     price_val = float(snap.get("price_usdt", 0.0) or 0.0)
     index_val = snap.get("index", 0)
     label_val = snap.get("label", "")
