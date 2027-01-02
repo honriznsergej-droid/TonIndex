@@ -591,11 +591,11 @@ def render_chart(history: list[dict], current_val: int, label: str, price: float
     r_outer, r_inner = 138, 104
 
     segments = [
-        (180, 144, "#1d4ed8"),
-        (144, 108, "#0284c7"),
-        (108, 72, "#00d8ff"),
-        (72, 36, "#22d3ee"),
-        (36, 0, "#67e8f9"),
+        (180, 144, "#172554"),
+        (144, 108, "#1d4ed8"),
+        (108, 72,  "#0284c7"),
+        (72,  36,  "#00d8ff"),
+        (36,  0,   "#a5f3fc"),
     ]
     for a1, a2, col in segments:
         wedge = Wedge(
@@ -606,8 +606,8 @@ def render_chart(history: list[dict], current_val: int, label: str, price: float
             width=r_outer - r_inner,
             facecolor=col,
             edgecolor="#060b16",
-            linewidth=2.5,
-            alpha=0.95,
+            linewidth=3.2,
+            alpha=0.98,
             zorder=3,
         )
         ax.add_patch(wedge)
