@@ -559,13 +559,13 @@ def render_chart(history: list[dict], current_val: int, label: str, price: float
     # 1. Шапка
     draw_card(24, 566, 1152, 52, edge="#1d6fa5", fill="#091324")
     _draw_ton_diamond(ax, 50, 592, size=10.5, color="#00e5ff")
-    ax.text(70, 592, "TON INDEX", color="#00e5ff", fontsize=15, fontweight="bold", va="center", zorder=5)
+    ax.text(68, 592, "TON INDEX", color="#00e5ff", fontsize=15, fontweight="bold", va="center", zorder=5)
     ax.text(
-        200,
+        212,
         592,
         "•  Индекс страха и жадности блокчейна TON",
         color="#7dd3fc",
-        fontsize=11.5,
+        fontsize=11.0,
         va="center",
         zorder=5,
     )
@@ -710,7 +710,7 @@ def render_chart(history: list[dict], current_val: int, label: str, price: float
             zorder=5,
         )
 
-        bar_x, bar_w, bar_h = 665, 275, 10
+        bar_x, bar_w, bar_h = 695, 240, 10
         ax.add_patch(
             FancyBboxPatch(
                 (bar_x, y - bar_h / 2),
