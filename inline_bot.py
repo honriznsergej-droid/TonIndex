@@ -4,7 +4,11 @@ import os
 import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, types
-from aiogram.types import InlineQueryResultPhoto
+from aiogram.types import (
+    InlineQueryResultArticle,
+    InputTextMessageContent,
+    LinkPreviewOptions,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("ton_inline_bot")
@@ -66,7 +70,7 @@ def explain_momentum(score: float | int | None) -> str:
     if val < 30:
         return "цена сильно просела, импульс слабый, но возможен отскок от перепроданности."
     if val < 45:
-        return "давление продавцов сохраняется, buyers пока защищают уровни без разворота."
+        return "давление продавцов сохраняется, покупатели пока защищают уровни без разворота."
     if val < 56:
         return "движение ровное, тренд ещё не оформился."
     if val < 70:
@@ -249,24 +253,35 @@ async def handle_inline(inline_query: types.InlineQuery):
     index_val = snap.get("index", 0)
     label_val = snap.get("label", "")
 
-    short_result = InlineQueryResultPhoto(
-        id=f"ton_idx_short_{ts_tag}",
-        photo_url=photo_url,
-        thumbnail_url=photo_url,
-        title=f"Индекс страха и жадности в экосистеме Ton: {index_val}/100 ({label_val})",
-        description=f"Короткая карточка • GRAM: ${price_val:.4f}",
-        caption=build_short_caption(snap),
-        parse_mode="HTML",
+    preview_opts = LinkPreviewOptions(
+        is_disabled=False,
+        url=photo_url,
+        prefer_large_media=True,
+        show_above_text=True,
     )
 
-    detailed_result = InlineQueryResultPhoto(
-        id=f"ton_idx_full_{ts_tag}",
-        photo_url=photo_url,
+    short_result = InlineQueryResultArticle(
+        id=f"ton_idx_short_{ts_tag}",
+        title=f"Короткий: Ton Index {index_val}/100 ({label_val})",
+        description=f"GRAM: ${price_val:.4f} • 5 метрик + ярлыки настроений",
         thumbnail_url=photo_url,
-        title=f"Ton Index (расширенный): {index_val}/100 ({label_val})",
-        description="Разбор всех 5 показателей простым языком + график",
-        caption=build_detailed_caption(snap),
-        parse_mode="HTML",
+        input_message_content=InputTextMessageContent(
+            message_text=build_short_caption(snap),
+            parse_mode="HTML",
+            link_preview_options=preview_opts,
+        ),
+    )
+
+    detailed_result = InlineQueryResultArticle(
+        id=f"ton_idx_full_{ts_tag}",
+        title=f"Расширенный: Ton Index {index_val}/100 ({label_val})",
+        description="Разбор всех 5 показателей простым языком",
+        thumbnail_url=photo_url,
+        input_message_content=InputTextMessageContent(
+            message_text=build_detailed_caption(snap),
+            parse_mode="HTML",
+            link_preview_options=preview_opts,
+        ),
     )
 
     try:
